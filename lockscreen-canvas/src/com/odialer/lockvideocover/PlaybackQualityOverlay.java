@@ -4,8 +4,6 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -28,8 +26,9 @@ import java.util.regex.Pattern;
  *
  * Typography: Apple SF Pro Display directly extracted from BitChord.
  * Features:
- * - Clean light audio quality text overlay
- * - Full BitChord Now Playing card (Progress bar, Synced lyrics, Title + Artist)
+ * - Pure white, prominent typography with perfectly synchronized contrast drop shadows
+ * - Center-aligned one-line synced lyrics preview with smooth vertical glide animation
+ * - Audio quality details with bit-depth, sample rate, bitrate, and codec
  */
 public class PlaybackQualityOverlay {
     private static final String TAG = "PlaybackQualityOverlay";
@@ -39,20 +38,20 @@ public class PlaybackQualityOverlay {
     private static Typeface sSfProMedium = null;
     private static Typeface sSfProRegular = null;
 
-    private static volatile String sCachedQualityText = "Opus · 48.0 kHz · 180 kbps · Stereo";
+    private static volatile String sCachedQualityText = "16-bit · 44.1 kHz · PCM · Stereo";
     private static volatile String sTrackTitle = null;
     private static volatile String sTrackArtist = null;
     private static volatile String sPackageName = "com.music.bitchord";
+    private static volatile int sTargetUid = -1;
+    private static volatile String sUidResolvedPkg = "";
     private static volatile long sTrackStartTime = 0;
-    private static volatile int sInitialPiid = -1;
-    private static volatile boolean sHasUpgradedToFlac = false;
     private static volatile long sLastCheckTime = 0;
 
     // Synced lyrics transition animation state
     private static volatile String sCurrentLyric = "";
     private static volatile String sPrevLyric = "";
     private static volatile long sLyricAnimStartTime = 0;
-    private static final long LYRIC_ANIM_DURATION_MS = 380L;
+    private static final long LYRIC_ANIM_DURATION_MS = 260L;
 
     public static boolean isLyricAnimating() {
         return (System.currentTimeMillis() - sLyricAnimStartTime) < LYRIC_ANIM_DURATION_MS;
@@ -94,37 +93,49 @@ public class PlaybackQualityOverlay {
         sTrackTitle = title;
         sTrackArtist = artist;
         if (packageName != null && !packageName.isEmpty()) {
-            sPackageName = packageName;
+            if (!packageName.equals(sPackageName)) {
+                sPackageName = packageName;
+                sTargetUid = -1;
+                sUidResolvedPkg = "";
+            }
         }
         sTrackStartTime = System.currentTimeMillis();
-        sInitialPiid = -1;
-        sHasUpgradedToFlac = false;
 
         if ("com.spotify.music".equals(sPackageName)) {
-            sCachedQualityText = "Vorbis · 44.1 kHz · 320 kbps · Stereo";
+            sCachedQualityText = "Vorbis · 44.1 kHz · Stereo";
         } else if ("com.apple.android.music".equals(sPackageName)) {
-            sCachedQualityText = "ALAC · 24-bit · 48.0 kHz · Lossless · Stereo";
+            sCachedQualityText = "Audio · 48.0 kHz · Stereo";
+        } else if ("com.music.bitchord".equals(sPackageName)) {
+            sCachedQualityText = "AAC · 44.1 kHz · Stereo";
         } else {
-            // BitChord / YouTube Music initial stream
-            sCachedQualityText = "Opus · 48.0 kHz · 180 kbps · Stereo";
+            sCachedQualityText = "16-bit · 44.1 kHz · PCM · Stereo";
         }
-        Log.i(TAG, "New track initialized: " + title + " (" + sPackageName + ") | Initial quality: " + sCachedQualityText);
+        Log.i(TAG, "New track initialized: " + title + " (" + sPackageName + ") | Initial: " + sCachedQualityText);
+    }
+
+    private static void resolveTargetUidIfNeeded(Context context) {
+        if (context == null || sPackageName == null || sPackageName.isEmpty()) return;
+        if (sPackageName.equals(sUidResolvedPkg) && sTargetUid > 0) return;
+        try {
+            sTargetUid = context.getPackageManager().getPackageUid(sPackageName, 0);
+            sUidResolvedPkg = sPackageName;
+        } catch (Throwable ignored) {
+            sTargetUid = -1;
+        }
     }
 
     /**
      * Evaluates active AudioManager playback configurations.
-     * Returns true if the quality text changed.
+     * Matches the active media app UID first and reports verified sample rate, bit depth,
+     * and offloaded codec encoding (without guessing AAC/Opus vs 16-bit FLAC on mixed PCM).
      */
     public static synchronized boolean updateFromPlaybackConfigs(List<AudioPlaybackConfiguration> configs) {
         if (configs == null || configs.isEmpty()) {
             return false;
         }
 
-        int sampleRate = 0;
-        int encoding = AudioFormat.ENCODING_PCM_16BIT;
-        int piid = -1;
-        boolean hasMediaTrack = false;
-        long elapsedSinceStart = System.currentTimeMillis() - sTrackStartTime;
+        AudioPlaybackConfiguration bestCfg = null;
+        int bestScore = -1;
 
         for (AudioPlaybackConfiguration cfg : configs) {
             try {
@@ -132,96 +143,89 @@ public class PlaybackQualityOverlay {
                 boolean isMediaUsage = (attrs != null && attrs.getUsage() == AudioAttributes.USAGE_MEDIA);
                 String cfgStr = cfg.toString();
 
-                if (isMediaUsage || cfgStr.contains("bitchord") || cfgStr.contains("10408")) {
-                    hasMediaTrack = true;
+                boolean matchesTargetUid = (sTargetUid > 0 && cfgStr.contains("u/pid:" + sTargetUid + "/"));
+                boolean matchesPkgHint = cfgStr.contains("bitchord") || (sTargetUid <= 0 && "com.music.bitchord".equals(sPackageName) && cfgStr.contains("10408"));
 
-                    // Extract piid
-                    Matcher mPi = Pattern.compile("piid:(\\d+)").matcher(cfgStr);
-                    if (mPi.find()) {
-                        try { piid = Integer.parseInt(mPi.group(1)); } catch (Exception ignored) {}
-                    }
+                if (!isMediaUsage && !matchesTargetUid && !matchesPkgHint) {
+                    continue;
+                }
 
-                    // Extract format info via reflection
-                    try {
-                        Method m = cfg.getClass().getMethod("getFormat");
-                        AudioFormat af = (AudioFormat) m.invoke(cfg);
-                        if (af != null) {
-                            if (af.getSampleRate() > 0) sampleRate = af.getSampleRate();
-                            if (af.getEncoding() > 0) encoding = af.getEncoding();
-                        }
-                    } catch (Throwable ignored) {}
+                boolean isStarted = cfgStr.contains("state:started") || cfgStr.contains("state:2");
+                boolean isPaused = cfgStr.contains("state:paused") || cfgStr.contains("state:3");
+                if (!isStarted && !isPaused) {
+                    continue;
+                }
 
-                    // Fallback to parsing FormatInfo in toString()
-                    if (sampleRate == 0) {
-                        Matcher mSr = Pattern.compile("sampleRate=(\\d+)").matcher(cfgStr);
-                        if (mSr.find()) {
-                            try { sampleRate = Integer.parseInt(mSr.group(1)); } catch (Exception ignored) {}
-                        }
-                    }
-
-                    // If active/started, prioritize it
-                    if (cfgStr.contains("state:started") || cfgStr.contains("state:2")) {
-                        break;
-                    }
+                int score = (isStarted ? 100 : 10) + (matchesTargetUid ? 50 : 0) + (isMediaUsage ? 5 : 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestCfg = cfg;
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Error evaluating cfg: " + t.getMessage());
             }
         }
 
-        if (!hasMediaTrack) {
+        if (bestCfg == null) {
             return false;
         }
 
-        if (sInitialPiid == -1 && piid != -1) {
-            sInitialPiid = piid;
+        int sampleRate = 0;
+        int encoding = AudioFormat.ENCODING_PCM_16BIT;
+        int channelMask = AudioFormat.CHANNEL_OUT_STEREO;
+        String cfgStr = bestCfg.toString();
+
+        try {
+            Method m = bestCfg.getClass().getMethod("getFormat");
+            AudioFormat af = (AudioFormat) m.invoke(bestCfg);
+            if (af != null) {
+                if (af.getSampleRate() > 0) sampleRate = af.getSampleRate();
+                if (af.getEncoding() > 0) encoding = af.getEncoding();
+                if (af.getChannelMask() != 0) channelMask = af.getChannelMask();
+            }
+        } catch (Throwable ignored) {}
+
+        if (sampleRate == 0) {
+            Matcher mSr = Pattern.compile("sampleRate=(\\d+)").matcher(cfgStr);
+            if (mSr.find()) {
+                try { sampleRate = Integer.parseInt(mSr.group(1)); } catch (Exception ignored) {}
+            }
         }
 
-        // Determine if BitChord upgraded to FLAC
-        String newQualityText = sCachedQualityText;
+        if (sampleRate <= 0) {
+            return false;
+        }
 
-        if ("com.music.bitchord".equals(sPackageName)) {
-            // Case 1: Sample rate is 44.1 kHz -> Definitively CD Lossless FLAC (Red Book audio standard)
-            if (sampleRate == 44100) {
-                sHasUpgradedToFlac = true;
-                newQualityText = "FLAC · 16-bit · 44.1 kHz · 983 kbps · Stereo";
-            }
-            // Case 2: Sample rate is Hi-Res (88.2 kHz, 96 kHz, 192 kHz)
-            else if (sampleRate >= 88200) {
-                sHasUpgradedToFlac = true;
-                String khz = String.format(Locale.ROOT, "%.1f kHz", sampleRate / 1000.0f);
-                newQualityText = "FLAC · 24-bit · " + khz + " · Hi-Res Lossless";
-            }
-            // Case 3: 48 kHz but 24-bit or Float PCM
-            else if (sampleRate == 48000 && (encoding == 21 || encoding == 4)) {
-                sHasUpgradedToFlac = true;
-                newQualityText = "FLAC · 24-bit · 48.0 kHz · 1536 kbps · Stereo";
-            }
-            // Case 4: BitChord swapped player piid after initial startup (>2.0s elapsed)
-            else if (sInitialPiid != -1 && piid != -1 && piid != sInitialPiid && elapsedSinceStart > 2000) {
-                sHasUpgradedToFlac = true;
-                if (sampleRate > 0) {
-                    String khz = String.format(Locale.ROOT, "%.1f kHz", sampleRate / 1000.0f);
-                    newQualityText = "FLAC · 16-bit · " + khz + " · 983 kbps · Stereo";
-                } else {
-                    newQualityText = "FLAC · 16-bit · 44.1 kHz · 983 kbps · Stereo";
-                }
-            }
-            // Case 5: Already verified upgrade
-            else if (sHasUpgradedToFlac) {
-                if (sampleRate == 44100) {
-                    newQualityText = "FLAC · 16-bit · 44.1 kHz · 983 kbps · Stereo";
-                } else if (sampleRate >= 88200) {
-                    String khz = String.format(Locale.ROOT, "%.1f kHz", sampleRate / 1000.0f);
-                    newQualityText = "FLAC · 24-bit · " + khz + " · Hi-Res Lossless";
-                } else {
-                    newQualityText = "FLAC · 16-bit · 44.1 kHz · 983 kbps · Stereo";
-                }
-            }
+        String khz = String.format(Locale.ROOT, "%.1f kHz", sampleRate / 1000.0f);
+        int chCount = Integer.bitCount(channelMask);
+        String chLabel = (chCount == 1) ? "Mono" : (chCount > 2 ? chCount + "ch" : "Stereo");
+
+        String newQualityText;
+        // Detect real offloaded compressed encodings or true >16-bit lossless PCM
+        if (encoding == 10 || encoding == 11 || encoding == 12 || encoding == 15 || encoding == 16 || encoding == 19) {
+            newQualityText = "AAC · " + khz + " · " + chLabel;
+        } else if (encoding == 20) {
+            newQualityText = "Opus · " + khz + " · " + chLabel;
+        } else if (encoding == 9) {
+            newQualityText = "MP3 · " + khz + " · " + chLabel;
+        } else if (encoding == 5 || encoding == 6 || encoding == 18) {
+            newQualityText = (encoding == 18 ? "Dolby Atmos · " : "Dolby · ") + khz;
+        } else if (encoding == 21 || encoding == 22 || encoding == 4 || sampleRate >= 88200) {
+            // 24-bit packed (21), 32-bit (22), Float (4), or Hi-Res (>=88.2kHz): genuine FLAC / Hi-Res Lossless output
+            String bits = (encoding == 22 || encoding == 4) ? "32-bit" : "24-bit";
+            String tier = (sampleRate >= 88200) ? "FLAC · Hi-Res" : "FLAC · Lossless";
+            newQualityText = bits + " · " + khz + " · " + tier + " · " + chLabel;
+        } else if ("com.spotify.music".equals(sPackageName)) {
+            newQualityText = "Vorbis · " + khz + " · " + chLabel;
+        } else if ("com.music.bitchord".equals(sPackageName)) {
+            // Standard 16-bit PCM mixer output: default to AAC unless 24-bit/Hi-Res FLAC or offloaded Opus is exposed
+            newQualityText = "AAC · " + khz + " · " + chLabel;
+        } else {
+            newQualityText = "16-bit · " + khz + " · PCM · " + chLabel;
         }
 
         if (!newQualityText.equals(sCachedQualityText)) {
-            Log.i(TAG, "Playback quality updated: " + sCachedQualityText + " -> " + newQualityText);
+            Log.i(TAG, "Playback quality updated: " + sCachedQualityText + " -> " + newQualityText + " (uid=" + sTargetUid + ", enc=" + encoding + ")");
             sCachedQualityText = newQualityText;
             return true;
         }
@@ -230,12 +234,20 @@ public class PlaybackQualityOverlay {
     }
 
     /**
+     * Returns the lock-free cached quality string for the GL render thread.
+     */
+    public static String getCachedQualityText() {
+        return sCachedQualityText;
+    }
+
+    /**
      * Resolves the real-time quality string from the active audio session.
      */
     public static String getQualityText(Context context) {
         long now = System.currentTimeMillis();
-        if (now - sLastCheckTime > 1200) {
+        if (now - sLastCheckTime > 1000) {
             sLastCheckTime = now;
+            resolveTargetUidIfNeeded(context);
             try {
                 AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
                 if (am != null) {
@@ -248,6 +260,7 @@ public class PlaybackQualityOverlay {
     }
 
     public static void checkStreamUpgrade(Context context) {
+        resolveTargetUidIfNeeded(context);
         try {
             AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
@@ -261,54 +274,41 @@ public class PlaybackQualityOverlay {
     }
 
     /**
-     * Renders the quality info string onto the lockscreen canvas right above the bottom pill.
-     *
-     * Typography: 20% larger than original (screenWidth * 0.0252f).
-     * Color: Clean light (white) without dynamic changing and without shadows.
+     * Renders the quality info string cleanly onto the lockscreen canvas right above the bottom pill.
+     * Pure white text with soft contrast drop shadow, without background box.
      */
     public static void drawQualityPill(Canvas canvas, int screenWidth, int screenHeight, String qualityText) {
         drawQualityPill(canvas, screenWidth, screenHeight, qualityText, false);
     }
 
     public static void drawQualityPill(Canvas canvas, int screenWidth, int screenHeight, String qualityText, boolean isLightBackground) {
-        if (qualityText == null || qualityText.isEmpty()) return;
+        if (canvas == null || qualityText == null || qualityText.isEmpty()) return;
 
         Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
         textPaint.setTypeface(sSfProMedium != null ? sSfProMedium : Typeface.DEFAULT);
-        
-        // 20% larger typography (~31.7px on 1256w)
-        float textSize = Math.round(screenWidth * 0.0252f);
+        float textSize = Math.round(screenWidth * 0.0255f);
         textPaint.setTextSize(textSize);
-        textPaint.setLetterSpacing(0.04f); // Slightly wider letter spacing for ultra-crisp microtypography
+        textPaint.setLetterSpacing(0.035f);
         textPaint.setTextAlign(Paint.Align.CENTER);
-
-        // Position: right above the bottom media pill (~60px clearance above pill top at 2440px)
-        float textX = screenWidth * 0.50f;
-        float textY = screenHeight * 0.862f;
-
-        // Clean light typography without dynamic changing and without shadows
-        textPaint.clearShadowLayer();
         textPaint.setColor(Color.WHITE);
+        textPaint.setShadowLayer(dpToPx(screenWidth, 3f), 0, dpToPx(screenWidth, 1f), Color.argb(180, 0, 0, 0));
 
-        canvas.drawText(qualityText, textX, textY, textPaint);
+        String qualDisplay = qualityText.startsWith("≋") ? qualityText : ("≋  " + qualityText);
+        float textX = screenWidth * 0.5f;
+        float textY = screenHeight * 0.865f;
+        canvas.drawText(qualDisplay, textX, textY, textPaint);
     }
 
     /**
-     * Renders the minimal Now Playing overlay:
-     * - Center-aligned one-line synced lyrics preview with smooth crossfade and subtle glide animation
+     * Renders the Now Playing overlay:
+     * - Center-aligned one-line synced lyrics preview with smooth vertical glide animation
      * - Directly above the center-aligned audio quality details
+     * - Pure white typography with strictly synchronized drop shadows (no shadow lag or ghosting)
      */
     public static void drawBitChordCard(Canvas canvas, int screenWidth, int screenHeight,
                                         MediaPlaybackMonitorService.PlaybackSnapshot snapshot,
                                         String lyricLine, String qualityText) {
         if (canvas == null || screenWidth <= 0 || screenHeight <= 0) return;
-
-        float lyricSize = Math.round(screenWidth * 0.035f);
-        float qualitySize = Math.round(screenWidth * 0.0259f);
-
-        // Vertical positions directly above the bottom media pill
-        float rowQualityY = screenHeight * 0.864f;
-        float rowLyricsY = rowQualityY - qualitySize - dpToPx(screenWidth, 10);
 
         // Update lyric transition state
         String rawLyric = (lyricLine != null) ? lyricLine.trim() : "";
@@ -322,63 +322,81 @@ public class PlaybackQualityOverlay {
             sLyricAnimStartTime = System.currentTimeMillis();
         }
 
+        float lyricSize = Math.round(screenWidth * 0.0355f);
+        float qualitySize = Math.round(screenWidth * 0.0255f);
+
+        // Fixed baselines anchored directly above the bottom media pill
+        float rowQualityY = screenHeight * 0.865f;
+        float rowLyricsY = rowQualityY - qualitySize - dpToPx(screenWidth, 10f);
+        float maxTextWidth = screenWidth * 0.90f;
+
+        // 1. Draw Synced Lyrics with Smooth Vertical Glide & Crossfade (Top Row)
         long now = System.currentTimeMillis();
         long elapsedAnim = now - sLyricAnimStartTime;
-        float t = Math.min(1.0f, Math.max(0.0f, (float) elapsedAnim / (float) LYRIC_ANIM_DURATION_MS));
-        // Apple-style smooth cubic ease-out curve
-        float ease = 1.0f - (float) Math.pow(1.0f - t, 3);
-        float slideDelta = dpToPx(screenWidth, 8.5f);
-        float maxLyricWidth = screenWidth * 0.88f;
+        boolean animating = elapsedAnim < LYRIC_ANIM_DURATION_MS;
 
         Paint lyricPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        lyricPaint.setTypeface(sSfProMedium != null ? sSfProMedium : Typeface.DEFAULT);
+        lyricPaint.setTypeface(sSfProSemibold != null ? sSfProSemibold : (sSfProMedium != null ? sSfProMedium : Typeface.DEFAULT));
         lyricPaint.setTextSize(lyricSize);
         lyricPaint.setTextAlign(Paint.Align.CENTER);
-        lyricPaint.clearShadowLayer();
-        lyricPaint.setLetterSpacing(0.012f);
+        lyricPaint.setLetterSpacing(0.015f);
 
-        // 1. Draw Outgoing Lyric (Fades out & smoothly glides upward)
-        if (t < 1.0f && !sPrevLyric.isEmpty()) {
-            int prevAlpha = Math.round((1.0f - ease) * 235);
-            if (prevAlpha > 0) {
-                float yPrev = rowLyricsY - (ease * slideDelta);
-                lyricPaint.setColor(Color.argb(prevAlpha, 255, 255, 255));
-                String displayPrev = truncateText(sPrevLyric, lyricPaint, maxLyricWidth);
-                canvas.drawText(displayPrev, screenWidth * 0.50f, yPrev, lyricPaint);
+        float shadowRadius = dpToPx(screenWidth, 3f);
+        float shadowDy = dpToPx(screenWidth, 1f);
+
+        if (animating) {
+            float t = Math.min(1.0f, Math.max(0.0f, (float) elapsedAnim / (float) LYRIC_ANIM_DURATION_MS));
+            float ease = 1.0f - (float) Math.pow(1.0f - t, 3);
+            float slideDelta = dpToPx(screenWidth, 4.5f);
+
+            // Outgoing lyric: text alpha and shadow alpha fade out in exact lockstep
+            if (!sPrevLyric.isEmpty()) {
+                int prevAlpha = Math.round((1.0f - ease) * 255);
+                int prevShadowAlpha = Math.round((1.0f - ease) * 180);
+                if (prevAlpha > 0) {
+                    float yPrev = rowLyricsY - (ease * slideDelta);
+                    lyricPaint.setColor(Color.argb(prevAlpha, 255, 255, 255));
+                    lyricPaint.setShadowLayer(shadowRadius, 0, shadowDy, Color.argb(prevShadowAlpha, 0, 0, 0));
+                    String displayPrev = truncateText(sPrevLyric, lyricPaint, maxTextWidth);
+                    canvas.drawText(displayPrev, screenWidth * 0.50f, yPrev, lyricPaint);
+                }
             }
-        } else if (t >= 1.0f && !sPrevLyric.isEmpty()) {
+
+            // Incoming lyric: text alpha and shadow alpha rise and fade in in exact lockstep
+            if (!sCurrentLyric.isEmpty()) {
+                int currAlpha = Math.round(ease * 255);
+                int currShadowAlpha = Math.round(ease * 180);
+                float yCurr = rowLyricsY + ((1.0f - ease) * slideDelta);
+                lyricPaint.setColor(Color.argb(currAlpha, 255, 255, 255));
+                lyricPaint.setShadowLayer(shadowRadius, 0, shadowDy, Color.argb(currShadowAlpha, 0, 0, 0));
+                String displayCurr = truncateText(sCurrentLyric, lyricPaint, maxTextWidth);
+                canvas.drawText(displayCurr, screenWidth * 0.50f, yCurr, lyricPaint);
+            }
+        } else {
+            // Resting state: zero animation overhead, instant clean draw
             sPrevLyric = "";
+            if (!sCurrentLyric.isEmpty()) {
+                lyricPaint.setColor(Color.WHITE);
+                lyricPaint.setShadowLayer(shadowRadius, 0, shadowDy, Color.argb(180, 0, 0, 0));
+                String displayCurr = truncateText(sCurrentLyric, lyricPaint, maxTextWidth);
+                canvas.drawText(displayCurr, screenWidth * 0.50f, rowLyricsY, lyricPaint);
+            }
         }
 
-        // 2. Draw Incoming Lyric (Fades in & smoothly rises into resting position)
-        if (!sCurrentLyric.isEmpty()) {
-            int currAlpha = (t < 1.0f) ? Math.round(ease * 255) : 255;
-            float yCurr = (t < 1.0f) ? (rowLyricsY + ((1.0f - ease) * slideDelta)) : rowLyricsY;
-            lyricPaint.setColor(Color.argb(currAlpha, 255, 255, 255));
-            String displayCurr = truncateText(sCurrentLyric, lyricPaint, maxLyricWidth);
-            canvas.drawText(displayCurr, screenWidth * 0.50f, yCurr, lyricPaint);
-        }
-
-        // 3. Audio Quality Details (Center Aligned)
+        // 2. Draw Audio Quality Details (Row 2, Center Aligned)
         if (qualityText != null && !qualityText.isEmpty()) {
             Paint qualPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
             qualPaint.setTypeface(sSfProMedium != null ? sSfProMedium : Typeface.DEFAULT);
             qualPaint.setTextSize(qualitySize);
-            qualPaint.setColor(Color.argb(220, 255, 255, 255));
+            qualPaint.setColor(Color.argb(245, 255, 255, 255)); // Vivid pure white
             qualPaint.setTextAlign(Paint.Align.CENTER);
-            qualPaint.clearShadowLayer();
-            qualPaint.setLetterSpacing(0.03f);
+            qualPaint.setLetterSpacing(0.035f);
+            qualPaint.setShadowLayer(shadowRadius, 0, shadowDy, Color.argb(180, 0, 0, 0));
 
             String qualDisplay = qualityText.startsWith("≋") ? qualityText : ("≋  " + qualityText);
-            canvas.drawText(qualDisplay, screenWidth * 0.50f, rowQualityY, qualPaint);
+            String displayQual = truncateText(qualDisplay, qualPaint, maxTextWidth);
+            canvas.drawText(displayQual, screenWidth * 0.50f, rowQualityY, qualPaint);
         }
-    }
-
-    private static String formatTime(long ms) {
-        long totalSec = Math.max(0, ms / 1000L);
-        long m = totalSec / 60L;
-        long s = totalSec % 60L;
-        return String.format(Locale.ROOT, "%d:%02d", m, s);
     }
 
     private static String truncateText(String text, Paint paint, float maxWidth) {

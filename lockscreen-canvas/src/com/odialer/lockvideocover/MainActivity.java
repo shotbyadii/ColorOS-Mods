@@ -2,6 +2,7 @@ package com.odialer.lockvideocover;
 
 import android.app.Activity;
 import android.app.WallpaperManager;
+import android.app.admin.DevicePolicyManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -69,6 +70,7 @@ public class MainActivity extends Activity {
     private TextView mNowPlayingTitle;
     private TextView mNowPlayingArtist;
     private TextView mCanvasStatePill;
+    private TextView mLockServiceStatusSub;
     private Switch mEngineToggle;
     private EditText mEtSpDc;
 
@@ -225,9 +227,7 @@ public class MainActivity extends Activity {
         mEngineToggle.setChecked(initialEnabled);
         mEngineToggle.setOnCheckedChangeListener((b, isChecked) -> {
             MediaPlaybackMonitorService.setInjectionEnabled(this, isChecked);
-            if (!isChecked) {
-                LockscreenWallpaperService.notifyPlaybackState(false);
-            }
+            MediaPlaybackMonitorService.requestResync();
             updateStatus();
             Toast.makeText(this, isChecked ? "60FPS Engine Enabled" : "Engine Paused", Toast.LENGTH_SHORT).show();
         });
@@ -272,6 +272,7 @@ public class MainActivity extends Activity {
         artToggle.setChecked(MediaPlaybackMonitorService.isAlbumArtOnNoCanvasEnabled(this));
         artToggle.setOnCheckedChangeListener((b, isChecked) -> {
             MediaPlaybackMonitorService.setAlbumArtOnNoCanvasEnabled(this, isChecked);
+            MediaPlaybackMonitorService.requestResync();
             Toast.makeText(this, isChecked ? "Album Art fallback enabled" : "Idle background will show if no Canvas", Toast.LENGTH_SHORT).show();
         });
         artToggleRow.addView(artToggle);
@@ -312,14 +313,85 @@ public class MainActivity extends Activity {
 
         Switch topGradToggle = new Switch(this);
         topGradToggle.setChecked(MediaPlaybackMonitorService.isTopGradientBlendEnabled(this));
-        topGradToggle.setOnCheckedChangeListener((b, isChecked) -> {
-            MediaPlaybackMonitorService.setTopGradientBlendEnabled(this, isChecked);
-            LockscreenWallpaperService.requestOverlayRedraw();
-            Toast.makeText(this, isChecked ? "Top Wallpaper Reveal enabled" : "Full-bleed canvas enabled", Toast.LENGTH_SHORT).show();
-        });
         topGradRow.addView(topGradToggle);
 
         engineCard.addView(topGradRow);
+
+        // Top Gradient Reveal Depth Slider (10% - 70%)
+        LinearLayout topGradSliderCol = new LinearLayout(this);
+        topGradSliderCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sliderColLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sliderColLp.topMargin = dp(10);
+        topGradSliderCol.setLayoutParams(sliderColLp);
+
+        LinearLayout topGradSliderHeader = new LinearLayout(this);
+        topGradSliderHeader.setOrientation(LinearLayout.HORIZONTAL);
+        topGradSliderHeader.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView topGradSliderLabel = new TextView(this);
+        topGradSliderLabel.setText("Reveal Depth");
+        topGradSliderLabel.setTextColor(couiLabelSecondary);
+        topGradSliderLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        topGradSliderLabel.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topGradSliderHeader.addView(topGradSliderLabel);
+
+        int currentRevealPct = MediaPlaybackMonitorService.getTopGradientRevealPercent(this);
+        TextView topGradPctBadge = new TextView(this);
+        topGradPctBadge.setText(currentRevealPct + "%");
+        topGradPctBadge.setTextColor(couiTheme);
+        topGradPctBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        topGradPctBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        topGradPctBadge.setPadding(dp(8), dp(2), dp(8), dp(2));
+        topGradPctBadge.setBackground(squircleBg(couiThemeHalftone, 8, 0));
+        topGradSliderHeader.addView(topGradPctBadge);
+
+        topGradSliderCol.addView(topGradSliderHeader);
+
+        android.widget.SeekBar topGradSeek = new android.widget.SeekBar(this);
+        topGradSeek.setMax(60); // 10% to 70%
+        topGradSeek.setProgress(currentRevealPct - 10);
+        topGradSeek.setProgressTintList(android.content.res.ColorStateList.valueOf(couiTheme));
+        topGradSeek.setThumbTintList(android.content.res.ColorStateList.valueOf(couiTheme));
+        LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        seekLp.topMargin = dp(4);
+        topGradSeek.setLayoutParams(seekLp);
+        topGradSliderCol.addView(topGradSeek);
+
+        Runnable syncTopGradSlider = () -> {
+            boolean enabled = topGradToggle.isChecked();
+            topGradSliderCol.setAlpha(enabled ? 1.0f : 0.4f);
+            topGradSeek.setEnabled(enabled);
+        };
+        syncTopGradSlider.run();
+
+        topGradSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                int pct = 10 + progress;
+                topGradPctBadge.setText(pct + "%");
+                if (fromUser) {
+                    MediaPlaybackMonitorService.setTopGradientRevealPercent(MainActivity.this, pct);
+                    LockscreenWallpaperService.requestOverlayRedraw();
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar seekBar) {}
+
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar seekBar) {}
+        });
+
+        topGradToggle.setOnCheckedChangeListener((b, isChecked) -> {
+            MediaPlaybackMonitorService.setTopGradientBlendEnabled(this, isChecked);
+            syncTopGradSlider.run();
+            LockscreenWallpaperService.requestOverlayRedraw();
+            Toast.makeText(this, isChecked ? "Top Wallpaper Reveal enabled" : "Full-bleed canvas enabled", Toast.LENGTH_SHORT).show();
+        });
+
+        engineCard.addView(topGradSliderCol);
 
         // Divider
         View divCard = new View(this);
@@ -358,6 +430,12 @@ public class MainActivity extends Activity {
         cardToggle.setChecked(MediaPlaybackMonitorService.isNowPlayingCardEnabled(this));
         cardToggle.setOnCheckedChangeListener((b, isChecked) -> {
             MediaPlaybackMonitorService.setNowPlayingCardEnabled(this, isChecked);
+            if (isChecked) {
+                MediaPlaybackMonitorService.PlaybackSnapshot s = MediaPlaybackMonitorService.getPlaybackSnapshot();
+                if (s != null && s.title != null && !s.title.trim().isEmpty()) {
+                    SyncedLyricsManager.prepareLyricsForTrack(s.title, s.artist, s.durationMs);
+                }
+            }
             LockscreenWallpaperService.requestOverlayRedraw();
             Toast.makeText(this, isChecked ? "Synced lyrics preview enabled" : "Audio quality details only", Toast.LENGTH_SHORT).show();
         });
@@ -456,7 +534,45 @@ public class MainActivity extends Activity {
         root.addView(createSectionHeader("CANVAS LOCKSCREEN TIMEOUT"));
         LinearLayout timeoutCard = createCard();
 
-        // 1. Master Toggle Row
+        // Keep Lockscreen Awake (Live Player Mode) Toggle Row
+        LinearLayout awakeRow = new LinearLayout(this);
+        awakeRow.setOrientation(LinearLayout.HORIZONTAL);
+        awakeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout awakeTextCol = new LinearLayout(this);
+        awakeTextCol.setOrientation(LinearLayout.VERTICAL);
+        awakeTextCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView awakeTitle = new TextView(this);
+        awakeTitle.setText("Keep Lockscreen Awake (Live Player)");
+        awakeTitle.setTextColor(couiLabelPrimary);
+        awakeTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        awakeTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        awakeTextCol.addView(awakeTitle);
+
+        TextView awakeSub = new TextView(this);
+        awakeSub.setText("Prevents lockscreen timeout or Always-On Display while engine is playing (great for car mounts or desk stands).");
+        awakeSub.setTextColor(couiLabelSecondary);
+        awakeSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        awakeSub.setPadding(0, dp(2), 0, 0);
+        awakeTextCol.addView(awakeSub);
+
+        awakeRow.addView(awakeTextCol);
+
+        Switch awakeToggle = new Switch(this);
+        awakeToggle.setChecked(CanvasScreenTimeoutManager.isKeepScreenAwakeEnabled(this));
+        awakeRow.addView(awakeToggle);
+        timeoutCard.addView(awakeRow);
+
+        // Divider between Live Player Keep-Awake and Auto Screen Timeout
+        View toDivAwake = new View(this);
+        toDivAwake.setBackgroundColor(couiContainer8);
+        LinearLayout.LayoutParams toDivAwakeLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        toDivAwakeLp.setMargins(0, dp(14), 0, dp(14));
+        toDivAwake.setLayoutParams(toDivAwakeLp);
+        timeoutCard.addView(toDivAwake);
+
+        // 1. Auto Screen Timeout Toggle Row
         LinearLayout toToggleRow = new LinearLayout(this);
         toToggleRow.setOrientation(LinearLayout.HORIZONTAL);
         toToggleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -546,6 +662,7 @@ public class MainActivity extends Activity {
                     cv.setBackground(squircleBg(sel ? couiTheme : couiContainer8, 12, sel ? 0 : couiCardStroke));
                     cv.setTextColor(sel ? Color.BLACK : couiLabelPrimary);
                 }
+                LockscreenWallpaperService.notifyTimeoutSettingsChanged();
                 Toast.makeText(this, "Canvas timeout set to " + sec + " seconds", Toast.LENGTH_SHORT).show();
             });
 
@@ -555,18 +672,36 @@ public class MainActivity extends Activity {
 
         timeoutCard.addView(chipsRow);
 
+        Runnable syncTimeoutControlsState = () -> {
+            boolean liveAwake = awakeToggle.isChecked();
+            boolean customTimeout = toToggle.isChecked() && !liveAwake;
+            toToggleRow.setAlpha(liveAwake ? 0.45f : 1.0f);
+            toToggle.setEnabled(!liveAwake);
+            durHeader.setAlpha(customTimeout ? 1.0f : 0.45f);
+            durSub.setText(liveAwake
+                    ? "Paused while Keep Lockscreen Awake (Live Player) is enabled:"
+                    : "Select how long the lock screen stays awake when canvas is playing:");
+            durSub.setAlpha(customTimeout ? 1.0f : 0.65f);
+            chipsRow.setAlpha(customTimeout ? 1.0f : 0.4f);
+            for (TextView cv : chipViews) {
+                cv.setEnabled(customTimeout);
+            }
+        };
+
+        awakeToggle.setOnCheckedChangeListener((b, isChecked) -> {
+            CanvasScreenTimeoutManager.setKeepScreenAwakeEnabled(this, isChecked);
+            syncTimeoutControlsState.run();
+            LockscreenWallpaperService.notifyTimeoutSettingsChanged();
+            Toast.makeText(this, isChecked ? "Live Player keep-awake active" : "Live Player keep-awake off", Toast.LENGTH_SHORT).show();
+        });
+
         toToggle.setOnCheckedChangeListener((b, isChecked) -> {
             CanvasScreenTimeoutManager.setTimeoutEnabled(this, isChecked);
-            chipsRow.setAlpha(isChecked ? 1.0f : 0.4f);
-            for (TextView cv : chipViews) {
-                cv.setEnabled(isChecked);
-            }
+            syncTimeoutControlsState.run();
+            LockscreenWallpaperService.notifyTimeoutSettingsChanged();
             Toast.makeText(this, isChecked ? "Canvas timeout enabled" : "Canvas timeout disabled (using system default)", Toast.LENGTH_SHORT).show();
         });
-        chipsRow.setAlpha(toToggle.isChecked() ? 1.0f : 0.4f);
-        for (TextView cv : chipViews) {
-            cv.setEnabled(toToggle.isChecked());
-        }
+        syncTimeoutControlsState.run();
 
         // Divider
         View toDiv1 = new View(this);
@@ -592,13 +727,20 @@ public class MainActivity extends Activity {
         testTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         testTextCol.addView(testTitle);
 
-        TextView testSub = new TextView(this);
-        testSub.setText("Active (Accessibility & Device Admin enabled)");
-        testSub.setTextColor(couiSuccess);
-        testSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        testSub.setPadding(0, dp(2), 0, 0);
-        testTextCol.addView(testSub);
+        mLockServiceStatusSub = new TextView(this);
+        mLockServiceStatusSub.setText("Checking...");
+        mLockServiceStatusSub.setTextColor(couiLabelSecondary);
+        mLockServiceStatusSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        mLockServiceStatusSub.setPadding(0, dp(2), 0, 0);
+        testTextCol.addView(mLockServiceStatusSub);
 
+        testTextCol.setOnClickListener(v -> {
+            if (!LockAccessibilityService.isConnected()) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } catch (Exception ignored) {}
+            }
+        });
         testRow.addView(testTextCol);
 
         TextView testBtn = createCapsuleButton("Test (2s)", couiContainer8, couiLabelPrimary, v -> {
@@ -637,25 +779,20 @@ public class MainActivity extends Activity {
         ivThumb.setBackground(squircleBg(couiContainer8, 12, couiCardStroke));
         ivThumb.setClipToOutline(true);
 
-        Bitmap previewBmp = null;
         boolean isVideoMode = WallpaperBackupManager.isIdleVideoMode(this);
-        if (isVideoMode) {
-            String vPath = WallpaperBackupManager.getEffectiveIdleVideoPath(this);
-            if (vPath != null && new File(vPath).exists()) {
-                try {
-                    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-                    mmr.setDataSource(vPath);
-                    previewBmp = mmr.getFrameAtTime(500000);
-                    mmr.release();
-                } catch (Exception ignored) {}
+        new Thread(() -> {
+            Bitmap previewBmp = null;
+            if (isVideoMode) {
+                previewBmp = WallpaperBackupManager.getIdleVideoPoster(MainActivity.this);
             }
-        }
-        if (previewBmp == null) {
-            previewBmp = WallpaperBackupManager.loadBackupBitmap(this);
-        }
-        if (previewBmp != null) {
-            ivThumb.setImageBitmap(previewBmp);
-        }
+            if (previewBmp == null) {
+                previewBmp = WallpaperBackupManager.loadBackupBitmap(MainActivity.this);
+            }
+            final Bitmap finalPreview = previewBmp;
+            if (finalPreview != null && !isFinishing() && !isDestroyed()) {
+                runOnUiThread(() -> ivThumb.setImageBitmap(finalPreview));
+            }
+        }).start();
         previewRow.addView(ivThumb);
 
         LinearLayout btnCol = new LinearLayout(this);
@@ -778,6 +915,7 @@ public class MainActivity extends Activity {
         TextView saveBtn = createCapsuleButton("Save & Update Token", couiTheme, Color.BLACK, v -> {
             String token = mEtSpDc.getText().toString().trim();
             SpotifyTokenManager.setSpDcToken(this, token);
+            MediaPlaybackMonitorService.requestResync();
             Toast.makeText(this, "Spotify sp_dc token saved!", Toast.LENGTH_SHORT).show();
         });
         tokenCard.addView(saveBtn);
@@ -862,6 +1000,29 @@ public class MainActivity extends Activity {
             mStatusPill.setText("ACTIVE");
             mStatusPill.setTextColor(couiTheme);
             mStatusPill.setBackground(squircleBg(couiThemeHalftone, 12, couiTheme));
+        }
+
+        if (mLockServiceStatusSub != null) {
+            boolean a11yOk = LockAccessibilityService.isConnected();
+            boolean adminOk = false;
+            try {
+                DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+                adminOk = (dpm != null && dpm.isAdminActive(new ComponentName(this, LockAdminReceiver.class)));
+            } catch (Throwable ignored) {}
+
+            if (a11yOk && adminOk) {
+                mLockServiceStatusSub.setText("Active (Accessibility & Device Admin enabled)");
+                mLockServiceStatusSub.setTextColor(couiSuccess);
+            } else if (a11yOk) {
+                mLockServiceStatusSub.setText("Active (Accessibility Service enabled)");
+                mLockServiceStatusSub.setTextColor(couiSuccess);
+            } else if (adminOk) {
+                mLockServiceStatusSub.setText("Active (Device Admin enabled)");
+                mLockServiceStatusSub.setTextColor(couiSuccess);
+            } else {
+                mLockServiceStatusSub.setText("Enable Accessibility or Device Admin for auto screen-off");
+                mLockServiceStatusSub.setTextColor(couiError);
+            }
         }
 
         if (MediaPlaybackMonitorService.sCurrentTitle != null && mNowPlayingTitle != null) {

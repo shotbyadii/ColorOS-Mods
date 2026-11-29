@@ -17,6 +17,8 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 public class SpotifyTokenManager {
     private static final String TAG = "SpotifyTokenManager";
@@ -24,12 +26,17 @@ public class SpotifyTokenManager {
     private static final String KEY_SP_DC = "sp_dc";
     private static final String DEFAULT_SP_DC = "AQCCI_HfnQhT-LPRvgGmtBDxgXB6YoZTkJ29M0FNWFpA1UYDrOOThOAk84v1t9T9OkGojZ3SJxAmnFdPuhKFU_GPCynSCQSqjDutOx1kohrkveV3e2t035H3SKIFC0Zou5hVqP-s4P-V6iJYvUvGpJgjkR6L9HFbwEB5ge1JipSQp6kahr4As6-Q1_AH5IE3-VvCVFOE1_05kdMHMPe6EQUzYHNpIc91fy68qvWHgPfVlX7n_izJLEGGSA0u_31nEUj28bnWol4ONw";
 
+    private static final long HARVEST_TIMEOUT_MS = 8000L;
+    private static final long FAILURE_COOLDOWN_MS = 60000L;
+
     private static volatile String sAccessToken = null;
     private static volatile long sTokenExpiryMs = 0;
     private static volatile String sClientId = null;
     private static volatile String sClientToken = null;
     private static volatile long sClientTokenExpiryMs = 0;
     private static volatile boolean sIsHarvesting = false;
+    private static volatile long sLastFailureMs = 0;
+    private static final List<TokenCallback> sPendingCallbacks = new ArrayList<>();
 
     public interface TokenCallback {
         void onTokenReady(String accessToken, String clientToken);
@@ -47,12 +54,13 @@ public class SpotifyTokenManager {
         invalidate();
     }
 
-    public static void invalidate() {
+    public static synchronized void invalidate() {
         sAccessToken = null;
         sTokenExpiryMs = 0;
         sClientId = null;
         sClientToken = null;
         sClientTokenExpiryMs = 0;
+        sLastFailureMs = 0;
     }
 
     public static synchronized void getAccessToken(Context context, TokenCallback callback) {
@@ -62,25 +70,57 @@ public class SpotifyTokenManager {
             return;
         }
 
+        if (sLastFailureMs > 0 && (now - sLastFailureMs) < FAILURE_COOLDOWN_MS) {
+            callback.onError("Spotify token cooldown active");
+            return;
+        }
+
+        sPendingCallbacks.add(callback);
         if (sIsHarvesting) {
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                getAccessToken(context, callback);
-            }, 1000);
             return;
         }
 
         sIsHarvesting = true;
         new Handler(Looper.getMainLooper()).post(() -> {
-            harvestTokenViaWebView(context.getApplicationContext(), callback);
+            harvestTokenViaWebView(context.getApplicationContext());
         });
     }
 
+    private static void notifySuccess(String accessToken, String clientToken) {
+        List<TokenCallback> waiters;
+        synchronized (SpotifyTokenManager.class) {
+            sIsHarvesting = false;
+            sLastFailureMs = 0;
+            waiters = new ArrayList<>(sPendingCallbacks);
+            sPendingCallbacks.clear();
+        }
+        for (TokenCallback cb : waiters) {
+            try {
+                cb.onTokenReady(accessToken, clientToken);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void notifyFailure(String err) {
+        List<TokenCallback> waiters;
+        synchronized (SpotifyTokenManager.class) {
+            sIsHarvesting = false;
+            sLastFailureMs = System.currentTimeMillis();
+            waiters = new ArrayList<>(sPendingCallbacks);
+            sPendingCallbacks.clear();
+        }
+        for (TokenCallback cb : waiters) {
+            try {
+                cb.onError(err);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    private static void harvestTokenViaWebView(Context context, TokenCallback callback) {
+    private static void harvestTokenViaWebView(Context context) {
         String spDc = getSpDcToken(context);
         if (spDc == null || spDc.trim().isEmpty()) {
-            sIsHarvesting = false;
-            callback.onError("sp_dc token is not configured");
+            notifyFailure("sp_dc token is not configured");
             return;
         }
 
@@ -94,12 +134,11 @@ public class SpotifyTokenManager {
         Handler timeoutHandler = new Handler(Looper.getMainLooper());
         Runnable timeoutRunnable = () -> {
             if (sIsHarvesting) {
-                sIsHarvesting = false;
                 destroyWebView(webViewRef[0]);
-                callback.onError("Spotify token harvest timed out (20s)");
+                notifyFailure("Spotify token harvest timed out");
             }
         };
-        timeoutHandler.postDelayed(timeoutRunnable, 20000);
+        timeoutHandler.postDelayed(timeoutRunnable, HARVEST_TIMEOUT_MS);
 
         try {
             WebView webView = new WebView(context);
@@ -127,13 +166,11 @@ public class SpotifyTokenManager {
 
                         Log.d(TAG, "Successfully harvested Spotify access token! Expires at " + expiresMs);
 
-                        // Now harvest client token in background thread
                         new Thread(() -> {
                             fetchClientToken(token, clientId);
-                            sIsHarvesting = false;
                             timeoutHandler.removeCallbacks(timeoutRunnable);
                             destroyWebView(webViewRef[0]);
-                            callback.onTokenReady(sAccessToken, sClientToken);
+                            notifySuccess(sAccessToken, sClientToken);
                         }).start();
 
                     } catch (Exception e) {
@@ -182,9 +219,8 @@ public class SpotifyTokenManager {
 
             webView.loadUrl("https://open.spotify.com/");
         } catch (Exception e) {
-            sIsHarvesting = false;
             timeoutHandler.removeCallbacks(timeoutRunnable);
-            callback.onError("WebView init failed: " + e.getMessage());
+            notifyFailure("WebView init failed: " + e.getMessage());
         }
     }
 
@@ -227,8 +263,8 @@ public class SpotifyTokenManager {
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("User-Agent", "Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(postData);

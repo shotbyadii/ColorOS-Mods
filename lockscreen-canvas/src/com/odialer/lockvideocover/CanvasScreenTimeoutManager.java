@@ -16,8 +16,10 @@ import android.util.Log;
  */
 public class CanvasScreenTimeoutManager {
     private static final String TAG = "CanvasTimeout";
+    private static final String PREF_NAME = "lock_video_cover_prefs";
     private static final String PREF_TIMEOUT_ENABLED = "canvas_timeout_enabled";
     private static final String PREF_TIMEOUT_SECONDS = "canvas_timeout_seconds";
+    private static final String PREF_KEEP_AWAKE = "keep_screen_awake";
     private static final int DEFAULT_TIMEOUT_SECONDS = 7;
 
     private final Context mContext;
@@ -30,27 +32,47 @@ public class CanvasScreenTimeoutManager {
     }
 
     public static boolean isTimeoutEnabled(Context context) {
-        return context.getSharedPreferences("lock_video_cover_prefs", Context.MODE_PRIVATE)
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                 .getBoolean(PREF_TIMEOUT_ENABLED, true);
     }
 
     public static void setTimeoutEnabled(Context context, boolean enabled) {
-        context.getSharedPreferences("lock_video_cover_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(PREF_TIMEOUT_ENABLED, enabled).apply();
     }
 
     public static int getTimeoutSeconds(Context context) {
-        return context.getSharedPreferences("lock_video_cover_prefs", Context.MODE_PRIVATE)
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                 .getInt(PREF_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS);
     }
 
     public static void setTimeoutSeconds(Context context, int seconds) {
-        context.getSharedPreferences("lock_video_cover_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                 .edit().putInt(PREF_TIMEOUT_SECONDS, seconds).apply();
+    }
+
+    public static boolean isKeepScreenAwakeEnabled(Context context) {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getBoolean(PREF_KEEP_AWAKE, false);
+    }
+
+    public static void setKeepScreenAwakeEnabled(Context context, boolean enabled) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(PREF_KEEP_AWAKE, enabled).apply();
     }
 
     public synchronized void onLockscreenBecameVisible(boolean isCanvasPlaying) {
         cancelScheduledTimeout();
+
+        boolean keepAwake = isCanvasPlaying
+                && isKeepScreenAwakeEnabled(mContext)
+                && MediaPlaybackMonitorService.isInjectionEnabled(mContext);
+
+        if (keepAwake) {
+            Log.d(TAG, "Live Player keep-awake active: holding lockscreen display awake indefinitely while visible.");
+            acquireScreenWakeLock(0L);
+            return;
+        }
 
         if (!isCanvasPlaying || !isTimeoutEnabled(mContext)) {
             Log.d(TAG, "Canvas timeout disabled or media not playing canvas; using system default timeout.");
@@ -61,28 +83,35 @@ public class CanvasScreenTimeoutManager {
         long timeoutMs = seconds * 1000L;
 
         Log.d(TAG, "Canvas is playing! Holding lockscreen display on for " + seconds + " seconds...");
+        acquireScreenWakeLock(timeoutMs + 500L);
 
-        // 1. Hold SCREEN_BRIGHT_WAKE_LOCK to prevent early system dimming/sleep
+        // Schedule display off at exactly timeoutMs
+        mIsScheduled = true;
+        mHandler.postDelayed(mSleepRunnable, timeoutMs);
+    }
+
+    private void acquireScreenWakeLock(long timeoutMs) {
         try {
             PowerManager pm = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
                 if (mWakeLock != null && mWakeLock.isHeld()) {
                     mWakeLock.release();
                 }
-                mWakeLock = pm.newWakeLock(
-                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                        "LockVideoCover:CanvasTimeout"
-                );
+                @SuppressWarnings("deprecation")
+                int flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                        | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                        | PowerManager.ON_AFTER_RELEASE;
+                mWakeLock = pm.newWakeLock(flags, "LockVideoCover:CanvasTimeout");
                 mWakeLock.setReferenceCounted(false);
-                mWakeLock.acquire(timeoutMs + 500);
+                if (timeoutMs > 0L) {
+                    mWakeLock.acquire(timeoutMs);
+                } else {
+                    mWakeLock.acquire();
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "Could not acquire wake lock: " + t.getMessage());
         }
-
-        // 2. Schedule display off at exactly timeoutMs
-        mIsScheduled = true;
-        mHandler.postDelayed(mSleepRunnable, timeoutMs);
     }
 
     public synchronized void onLockscreenBecameInvisible() {

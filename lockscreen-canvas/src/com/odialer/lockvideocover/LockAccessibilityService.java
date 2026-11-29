@@ -33,6 +33,10 @@ public class LockAccessibilityService extends AccessibilityService {
         }
     }
 
+    public static boolean isConnected() {
+        return sInstance != null;
+    }
+
     public static boolean lockScreen() {
         if (sInstance != null) {
             Log.d(TAG, "Executing GLOBAL_ACTION_LOCK_SCREEN via AccessibilityService");

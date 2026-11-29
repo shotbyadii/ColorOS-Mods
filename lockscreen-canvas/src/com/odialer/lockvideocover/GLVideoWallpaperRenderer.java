@@ -7,7 +7,6 @@ import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
-import android.os.Build;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
@@ -28,25 +27,28 @@ import java.io.FileInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * 60FPS OpenGL ES 2.0 Renderer with Glitch-Free ColorOS 17 Transitions.
- * Supports:
- * - 60FPS Spotify/Apple Music Canvas video loops while playing.
- * - Full-screen static album art background when a song has no canvas.
- * - Idle Oppo Find X9 live wallpaper that plays exactly once and rests on final frame.
+ * Hardware-accelerated 60FPS OpenGL ES 2.0 Live Wallpaper Renderer.
+ * Rewritten with:
+ * - Generation-validated track state & MediaPlayer serial guards (no stale callbacks)
+ * - Off-GL-thread artwork blur/feathering so OpenGL never stalls during track skips
+ * - Deduplicated render loop scheduling (zero stacked timers)
+ * - Seamless crossfades between Idle Wallpaper <-> Album Art Cover <-> Canvas Video
  */
 public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailableListener {
-    private static final String TAG = "GLVideoRenderer";
+    private static final String TAG = "GLVideoWallpaper";
 
     private static final String VERTEX_SHADER =
             "attribute vec4 aPosition;\n" +
-            "attribute vec4 aTexCoord;\n" +
-            "uniform mat4 uSTMatrix;\n" +
+            "attribute vec2 aTexCoord;\n" +
             "varying vec2 vTexCoord;\n" +
+            "uniform mat4 uSTMatrix;\n" +
             "void main() {\n" +
             "  gl_Position = aPosition;\n" +
-            "  vTexCoord = (uSTMatrix * aTexCoord).xy;\n" +
+            "  vTexCoord = (uSTMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;\n" +
             "}\n";
 
     private static final String FRAGMENT_SHADER_OES =
@@ -60,6 +62,8 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             "uniform vec2 uResolution;\n" +
             "uniform int uUseRipple;\n" +
             "uniform int uTopGradientEnabled;\n" +
+            "uniform float uTopGradStart;\n" +
+            "uniform float uTopGradEnd;\n" +
             "void main() {\n" +
             "  vec2 normCoord = gl_FragCoord.xy / uResolution.xy;\n" +
             "  vec2 diff = normCoord - uRippleCenter;\n" +
@@ -79,11 +83,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             "  }\n" +
             "  vec4 color = texture2D(sTexture, coord);\n" +
             "  color.rgb += vec3(light);\n" +
-            "  // Top feathering reveal: blends video into stock wallpaper if enabled\n" +
             "  float topAlpha = 1.0;\n" +
             "  if (uTopGradientEnabled == 1) {\n" +
-            "    float topBound = 0.77;\n" +
-            "    topAlpha = smoothstep(topBound, topBound - 0.30, normCoord.y);\n" +
+            "    topAlpha = 1.0 - smoothstep(uTopGradStart, uTopGradEnd, normCoord.y);\n" +
             "  }\n" +
             "  if (uUseRipple == 1) {\n" +
             "    float feather = 0.18;\n" +
@@ -103,6 +105,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             "uniform float uRippleRadius;\n" +
             "uniform vec2 uResolution;\n" +
             "uniform int uUseRipple;\n" +
+            "uniform int uTopGradientEnabled;\n" +
+            "uniform float uTopGradStart;\n" +
+            "uniform float uTopGradEnd;\n" +
             "void main() {\n" +
             "  vec2 normCoord = gl_FragCoord.xy / uResolution.xy;\n" +
             "  vec2 diff = normCoord - uRippleCenter;\n" +
@@ -122,18 +127,24 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             "  }\n" +
             "  vec4 color = texture2D(sTexture, coord);\n" +
             "  color.rgb += vec3(light);\n" +
+            "  float topAlpha = 1.0;\n" +
+            "  if (uTopGradientEnabled == 1) {\n" +
+            "    topAlpha = 1.0 - smoothstep(uTopGradStart, uTopGradEnd, normCoord.y);\n" +
+            "  }\n" +
             "  if (uUseRipple == 1) {\n" +
             "    float feather = 0.18;\n" +
             "    float radialAlpha = 1.0 - smoothstep(uRippleRadius - feather, uRippleRadius + feather, dist);\n" +
-            "    gl_FragColor = vec4(color.rgb, color.a * uAlpha * radialAlpha);\n" +
+            "    gl_FragColor = vec4(color.rgb, color.a * uAlpha * radialAlpha * topAlpha);\n" +
             "  } else {\n" +
-            "    gl_FragColor = vec4(color.rgb, color.a * uAlpha);\n" +
+            "    gl_FragColor = vec4(color.rgb, color.a * uAlpha * topAlpha);\n" +
             "  }\n" +
             "}\n";
 
     private final Context mContext;
     private final HandlerThread mGLThread;
     private final Handler mGLHandler;
+    private final ExecutorService mArtFormatExecutor = Executors.newSingleThreadExecutor();
+    private volatile boolean mDestroyed = false;
 
     private EGLDisplay mEGLDisplay = EGL14.EGL_NO_DISPLAY;
     private EGLContext mEGLContext = EGL14.EGL_NO_CONTEXT;
@@ -147,14 +158,20 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     private int mQualityTexId = 0;
     private int mPrevArtTexId = 0;
 
-    // Smooth Canvas Video Dissolve over Static Artwork (500ms ease-out)
-    private static final long VIDEO_FADE_DURATION_MS = 500;
+    // Track & async guards
+    private volatile int mLatestRequestedGen = 0;
+    private int mActiveGeneration = 0;
+    private int mArtFormatRequestId = 0;
+    private int mPlayerSerial = 0;
+
+    // Smooth Canvas Video Dissolve over Static Artwork / Wallpaper (420ms ease-out)
+    private static final long VIDEO_FADE_DURATION_MS = 420;
     private long mVideoFadeStartTime = 0;
     private boolean mIsVideoFadingIn = false;
     private float mVideoAlpha = 0.0f;
 
-    // Smooth Track-to-Track Album Art Crossfade (350ms ease-out)
-    private static final long ART_CROSSFADE_DURATION_MS = 350;
+    // Smooth Track-to-Track Album Art Crossfade (320ms ease-out)
+    private static final long ART_CROSSFADE_DURATION_MS = 320;
     private long mArtCrossfadeStartTime = 0;
     private boolean mIsArtCrossfading = false;
     private float mArtAlpha = 1.0f;
@@ -162,10 +179,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     private Bitmap mQualityBitmap = null;
     private Canvas mQualityCanvas = null;
     private String mLastQualityText = null;
-    private final ByteBuffer mPixelBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder());
-    private long mLastLuminanceSampleTime = 0;
     private long mLastCardDrawTime = 0;
-    private boolean mIsBgLight = false;
     private boolean mNeedRedrawQuality = false;
 
     private SurfaceTexture mSurfaceTexture;
@@ -182,6 +196,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     private boolean mIsVisible = false;
     private boolean mHasNewVideoFrame = false;
     private boolean mVideoIsReady = false;
+    private boolean mCurrentPlayerIsIdle = false;
 
     private String mActiveCanvasVideoPath = null;
     private String mEffectiveIdleVideoPath = null;
@@ -191,49 +206,51 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     private Bitmap mRawAlbumArtBitmap = null;
     private boolean mIsDisplayingAlbumArt = false;
 
-    // Idle Video Control: Ensure it plays only once per wake session
     private boolean mIdleVideoHasCompleted = false;
 
     // Transition State: ColorOS Radial Ripple Shader Animation
-    private static final long TRANSITION_DURATION_MS = 480;
+    private static final long TRANSITION_DURATION_MS = 460;
     private long mTransitionStartTime = 0;
     private boolean mIsTransitioning = false;
     private boolean mTransitionFadeIn = true;
-    private float mCurrentAlpha = 1.0f;
+    private float mCurrentAlpha = 0.0f;
     private float mRippleRadius = 0.0f;
     private static final float BUTTON_POS_X = 0.592f;
-    private static final float BUTTON_POS_Y = 0.077f; // Lockscreen bottom pill play/pause button (212px from bottom on 2760h)
+    private static final float BUTTON_POS_Y = 0.077f;
     private static final float MAX_RIPPLE_RADIUS = 2.45f;
 
     private final float[] mSTMatrix = new float[16];
     private final float[] mIdentityMatrix = new float[16];
 
-    private FloatBuffer mQuadVertices;
-    private FloatBuffer mQuadTexCoords;
+    private final FloatBuffer mQuadVertices;
+    private final FloatBuffer mFullScreenQuad;
+    private final FloatBuffer mQuadTexCoords;
+    private final FloatBuffer m2DTexCoords;
+
+    private final Runnable mScheduledRenderRunnable = this::renderCurrentState;
 
     public GLVideoWallpaperRenderer(Context context) {
         mContext = context.getApplicationContext();
-        android.opengl.Matrix.setIdentityM(mIdentityMatrix, 0);
+        Matrix.setIdentityM(mIdentityMatrix, 0);
 
-        float[] quadVertices = {
-                -1.0f, -1.0f,
-                 1.0f, -1.0f,
-                -1.0f,  1.0f,
-                 1.0f,  1.0f
-        };
-        mQuadVertices = ByteBuffer.allocateDirect(quadVertices.length * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(quadVertices);
+        float[] fullQuad = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
+        mQuadVertices = ByteBuffer.allocateDirect(fullQuad.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(fullQuad);
         mQuadVertices.position(0);
 
-        float[] quadTexCoords = {
-                0.0f, 0.0f,
-                1.0f, 0.0f,
-                0.0f, 1.0f,
-                1.0f, 1.0f
-        };
+        mFullScreenQuad = ByteBuffer.allocateDirect(fullQuad.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(fullQuad);
+        mFullScreenQuad.position(0);
+
+        float[] quadTexCoords = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
         mQuadTexCoords = ByteBuffer.allocateDirect(quadTexCoords.length * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer().put(quadTexCoords);
         mQuadTexCoords.position(0);
+
+        float[] texCoords2D = { 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+        m2DTexCoords = ByteBuffer.allocateDirect(texCoords2D.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(texCoords2D);
+        m2DTexCoords.position(0);
 
         mEffectiveIdleVideoPath = WallpaperBackupManager.getEffectiveIdleVideoPath(mContext);
 
@@ -251,13 +268,10 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             mWidth = width;
             mHeight = height;
             GLES20.glViewport(0, 0, width, height);
-            if (mIsDisplayingAlbumArt && mAlbumArtBitmap != null) {
-                if (mAlbumArtBitmap.getWidth() != mWidth || mAlbumArtBitmap.getHeight() != mHeight) {
-                    Bitmap reformat = AlbumArtAestheticFraming.formatForLockscreen(mContext, mAlbumArtBitmap, mWidth, mHeight);
-                    if (reformat != null) {
-                        mAlbumArtBitmap = reformat;
-                        updateAlbumArtTexture(mAlbumArtBitmap);
-                    }
+            mNeedRedrawQuality = true;
+            if (mRawAlbumArtBitmap != null && !mRawAlbumArtBitmap.isRecycled()) {
+                if (mAlbumArtBitmap == null || mAlbumArtBitmap.getWidth() != mWidth || mAlbumArtBitmap.getHeight() != mHeight) {
+                    scheduleArtworkFormatLocked(mActiveGeneration, mRawAlbumArtBitmap);
                 }
             }
             renderCurrentState();
@@ -265,130 +279,221 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     }
 
     public void onVisibilityChanged(boolean visible) {
-        mIsVisible = visible;
         mGLHandler.post(() -> {
-            Log.d(TAG, "Visibility: " + visible + " | isMediaPlaying: " + mIsMediaPlaying);
+            mIsVisible = visible;
+            Log.d(TAG, "Visibility: " + visible
+                    + " | isMediaPlaying: " + mIsMediaPlaying
+                    + " | topGrad: " + MediaPlaybackMonitorService.isTopGradientBlendEnabled(mContext)
+                    + " | keepAwake: " + CanvasScreenTimeoutManager.isKeepScreenAwakeEnabled(mContext)
+                    + " | idleBmp: " + (mIdleBitmap != null ? (mIdleBitmap.getWidth() + "x" + mIdleBitmap.getHeight()) : "null"));
             if (visible) {
-                // When screen wakes up, allow idle video to play its opening animation once
                 mIdleVideoHasCompleted = false;
+                mNeedRedrawQuality = true;
                 resumeAppropriatePlayback();
             } else {
+                mGLHandler.removeCallbacks(mScheduledRenderRunnable);
                 if (mMediaPlayer != null && mMediaPlayer.isPlaying()) {
-                    try { mMediaPlayer.pause(); } catch (Exception ignored) {}
+                    try {
+                        mMediaPlayer.pause();
+                    } catch (Exception ignored) {}
                 }
             }
         });
     }
 
-    public boolean isCanvasVideoPlaying() {
-        return mIsMediaPlaying && mActiveCanvasVideoPath != null && mVideoIsReady;
+    /**
+     * Called immediately when track changes to a new song generation.
+     * Immediately stops any previous track's Canvas video and starts displaying the new cover if present.
+     */
+    public void onTrackChanged(int generation, Bitmap initialAlbumArt, boolean isPlaying) {
+        mLatestRequestedGen = generation;
+        mGLHandler.post(() -> {
+            if (mDestroyed || generation < mLatestRequestedGen) {
+                return;
+            }
+            boolean wasShowingVideo = mVideoIsReady && !mCurrentPlayerIsIdle;
+            boolean wasShowingArt = mIsDisplayingAlbumArt && mAlbumArtBitmap != null;
+
+            mActiveGeneration = generation;
+            mActiveCanvasVideoPath = null;
+            mIsMediaPlaying = isPlaying;
+
+            // Stop previous song's canvas video immediately (preserve idle video if playback is paused)
+            if (!mCurrentPlayerIsIdle || isPlaying) {
+                stopVideoPlayback();
+            }
+            mNeedRedrawQuality = true;
+
+            // Cancel any pending fade-out to idle only if new track is actually playing
+            if (isPlaying && mIsTransitioning && !mTransitionFadeIn) {
+                mIsTransitioning = false;
+                mTransitionFadeIn = true;
+                mCurrentAlpha = (wasShowingVideo || wasShowingArt) ? 1.0f : 0.0f;
+            }
+
+            if (initialAlbumArt != null && MediaPlaybackMonitorService.isAlbumArtOnNoCanvasEnabled(mContext)) {
+                if (wasShowingVideo && !wasShowingArt) {
+                    clearAlbumArtReferences();
+                    mIsArtCrossfading = false;
+                }
+                mRawAlbumArtBitmap = initialAlbumArt;
+                scheduleArtworkFormatLocked(generation, initialAlbumArt);
+                if (isPlaying && mAlbumArtBitmap == null) {
+                    mAlbumArtBitmap = initialAlbumArt;
+                    updateAlbumArtTexture(mAlbumArtBitmap);
+                    mIsDisplayingAlbumArt = true;
+                    if (mCurrentAlpha < 0.99f) {
+                        startTransitionToMedia();
+                    } else {
+                        renderCurrentState();
+                    }
+                }
+            } else {
+                clearAlbumArtReferences();
+                mIsDisplayingAlbumArt = false;
+                mIsArtCrossfading = false;
+                if (!mIsTransitioning) {
+                    mCurrentAlpha = isPlaying ? 1.0f : 0.0f;
+                }
+                renderCurrentState();
+            }
+        });
     }
 
-    public void playActiveCanvasVideo(String videoPath) {
-        if (videoPath == null) {
-            mActiveCanvasVideoPath = null;
-            mGLHandler.post(() -> {
-                stopVideoPlayback();
-                mVideoIsReady = false;
-                mVideoAlpha = 0.0f;
-                mIsVideoFadingIn = false;
-                if (mAlbumArtBitmap != null) {
+    /**
+     * Called when a Canvas MP4 resolves for `generation`.
+     */
+    public void playActiveCanvasVideo(int generation, String videoPath) {
+        if (generation < mLatestRequestedGen) return;
+        mGLHandler.post(() -> {
+            if (mDestroyed || generation != mActiveGeneration) {
+                Log.d(TAG, "Discarding stale video in GL thread: gen=" + generation + " active=" + mActiveGeneration);
+                return;
+            }
+            if (videoPath == null) {
+                mActiveCanvasVideoPath = null;
+                if (!mCurrentPlayerIsIdle) {
+                    stopVideoPlayback();
+                }
+                if (mIsMediaPlaying && mAlbumArtBitmap != null && MediaPlaybackMonitorService.isAlbumArtOnNoCanvasEnabled(mContext)) {
                     mIsDisplayingAlbumArt = true;
                     updateAlbumArtTexture(mAlbumArtBitmap);
+                } else {
+                    mIsDisplayingAlbumArt = false;
                 }
                 renderCurrentState();
-            });
-            return;
-        }
-        if (videoPath.equals(mActiveCanvasVideoPath) && mVideoIsReady && mMediaPlayer != null && mMediaPlayer.isPlaying()) {
-            return;
-        }
-        mActiveCanvasVideoPath = videoPath;
-        mIsMediaPlaying = true;
-        // Don't re-trigger a second button ripple if we are already displaying media / transitioning
-        boolean animateFromButton = !mIsDisplayingAlbumArt && !mVideoIsReady && !mIsTransitioning && mCurrentAlpha < 0.99f;
-        mGLHandler.post(() -> {
-            startVideoPlayback(videoPath, true, animateFromButton);
+                return;
+            }
+
+            if (videoPath.equals(mActiveCanvasVideoPath) && mVideoIsReady && mMediaPlayer != null && !mCurrentPlayerIsIdle) {
+                if (mIsMediaPlaying) {
+                    try {
+                        if (!mMediaPlayer.isPlaying() && mIsVisible) {
+                            mMediaPlayer.start();
+                        }
+                    } catch (Exception ignored) {}
+                    renderCurrentState();
+                }
+                return;
+            }
+
+            mActiveCanvasVideoPath = videoPath;
+            if (!mIsMediaPlaying) {
+                Log.d(TAG, "Cached canvas video for gen=" + generation + " while playback paused");
+                return;
+            }
+
+            if (mIsTransitioning && !mTransitionFadeIn) {
+                mIsTransitioning = false;
+                mTransitionFadeIn = true;
+            }
+
+            boolean animateRipple = !mIsDisplayingAlbumArt && !mVideoIsReady && !mIsTransitioning && mCurrentAlpha < 0.99f;
+            startVideoPlayback(videoPath, true, false, animateRipple);
         });
     }
 
-    public void displayAlbumArt(Bitmap albumArt) {
-        if (albumArt == null) return;
-        mIsMediaPlaying = true;
+    /**
+     * Called when Cover artwork resolves or upgrades to higher resolution for `generation`.
+     */
+    public void displayAlbumArt(int generation, Bitmap albumArt) {
+        if (albumArt == null || generation < mLatestRequestedGen) return;
         mGLHandler.post(() -> {
-            boolean wasAlreadyShowingMedia = (mAlbumArtBitmap != null || mVideoIsReady);
+            if (mDestroyed || generation != mActiveGeneration) {
+                return;
+            }
+            // If a Canvas video is already active or selected for this SAME track, just cache raw art without killing video
+            if (mActiveCanvasVideoPath != null) {
+                mRawAlbumArtBitmap = albumArt;
+                return;
+            }
+            // Skip redundant re-blur if this exact same Bitmap instance is already queued/displayed for this generation
+            if (albumArt == mRawAlbumArtBitmap && (mIsDisplayingAlbumArt || mArtFormatRequestId > 0)) {
+                return;
+            }
+
+            if (mIsMediaPlaying && mIsTransitioning && !mTransitionFadeIn) {
+                mIsTransitioning = false;
+                mTransitionFadeIn = true;
+            }
+
             mRawAlbumArtBitmap = albumArt;
-            Bitmap formatted = albumArt;
-            if (mWidth > 0 && mHeight > 0) {
-                if (albumArt.getWidth() != mWidth || albumArt.getHeight() != mHeight) {
-                    formatted = AlbumArtAestheticFraming.formatForLockscreen(mContext, albumArt, mWidth, mHeight);
-                }
-            }
+            scheduleArtworkFormatLocked(generation, albumArt);
+        });
+    }
 
-            // Crossfade artwork if changing tracks while media was already showing
-            if (wasAlreadyShowingMedia && mAlbumArtBitmap != null && !mAlbumArtBitmap.isRecycled() && mPrevArtTexId != 0) {
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mPrevArtTexId);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, mAlbumArtBitmap, 0);
-                mIsArtCrossfading = true;
-                mArtAlpha = 0.0f;
-                mArtCrossfadeStartTime = System.currentTimeMillis();
-            } else {
-                mIsArtCrossfading = false;
-                mArtAlpha = 1.0f;
-            }
-
-            mAlbumArtBitmap = (formatted != null) ? formatted : albumArt;
-            updateAlbumArtTexture(mAlbumArtBitmap);
-
-            // Immediately stop old video playback so it doesn't linger during download
+    /**
+     * Clears media back to idle wallpaper for `generation` (when no Canvas and art fallback is disabled).
+     */
+    public void clearMediaToIdle(int generation) {
+        mGLHandler.post(() -> {
+            if (mDestroyed || generation != mActiveGeneration) return;
             mActiveCanvasVideoPath = null;
             stopVideoPlayback();
-            mVideoIsReady = false;
-            mVideoAlpha = 0.0f;
-            mIsVideoFadingIn = false;
-            mIsDisplayingAlbumArt = true;
-
-            // Only trigger a new ripple from button if starting fresh from idle or if currently fading out
-            if (!wasAlreadyShowingMedia || (mIsTransitioning && !mTransitionFadeIn) || mCurrentAlpha < 0.95f) {
-                startTransitionToMedia();
-            } else {
-                renderCurrentState();
-            }
+            clearAlbumArtReferences();
+            mIsDisplayingAlbumArt = false;
+            mIsArtCrossfading = false;
+            startFadeOutToIdle();
         });
     }
 
     public void pausePlayback() {
-        mIsMediaPlaying = false;
-        mGLHandler.post(this::startFadeOutToIdle);
+        mGLHandler.post(() -> {
+            mIsMediaPlaying = false;
+            startFadeOutToIdle();
+        });
     }
 
     public void resumePlayback() {
-        mIsMediaPlaying = true;
         mGLHandler.post(() -> {
+            mIsMediaPlaying = true;
+            if (mIsTransitioning && !mTransitionFadeIn) {
+                mIsTransitioning = false;
+                mTransitionFadeIn = true;
+            }
+
             if (mActiveCanvasVideoPath != null) {
-                // If we are not currently playing the active canvas video, or player isn't ready/playing, restart clean
-                if (!mActiveCanvasVideoPath.equals(mCurrentlyPlayingVideoPath) || mMediaPlayer == null || !mVideoIsReady) {
-                    startVideoPlayback(mActiveCanvasVideoPath, true, false);
-                } else {
+                if (mActiveCanvasVideoPath.equals(mCurrentlyPlayingVideoPath) && mMediaPlayer != null && mVideoIsReady && !mCurrentPlayerIsIdle) {
                     try {
-                        if (!mMediaPlayer.isPlaying()) {
+                        if (!mMediaPlayer.isPlaying() && mIsVisible) {
                             mMediaPlayer.start();
                         }
-                        if (!mTransitionFadeIn || mCurrentAlpha < 0.99f) {
+                        if (mCurrentAlpha < 0.99f) {
                             startTransitionToMedia();
                         } else {
                             renderCurrentState();
                         }
                     } catch (Exception e) {
-                        Log.w(TAG, "Failed to start existing player on resume, restarting: " + e.getMessage());
-                        startVideoPlayback(mActiveCanvasVideoPath, true, false);
+                        startVideoPlayback(mActiveCanvasVideoPath, true, false, false);
                     }
+                } else {
+                    startVideoPlayback(mActiveCanvasVideoPath, true, false, false);
                 }
-            } else if (mRawAlbumArtBitmap != null) {
-                mIsDisplayingAlbumArt = true;
+            } else if (mAlbumArtBitmap != null && MediaPlaybackMonitorService.isAlbumArtOnNoCanvasEnabled(mContext)) {
                 stopVideoPlayback();
+                mIsDisplayingAlbumArt = true;
                 updateAlbumArtTexture(mAlbumArtBitmap);
-                if (!mTransitionFadeIn || mCurrentAlpha < 0.99f) {
+                if (mCurrentAlpha < 0.99f) {
                     startTransitionToMedia();
                 } else {
                     renderCurrentState();
@@ -399,12 +504,92 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         });
     }
 
+    private void scheduleArtworkFormatLocked(int generation, Bitmap rawArt) {
+        final int reqId = ++mArtFormatRequestId;
+        final int targetW = mWidth;
+        final int targetH = mHeight;
+
+        mArtFormatExecutor.execute(() -> {
+            if (mDestroyed || generation != mLatestRequestedGen || reqId != mArtFormatRequestId) {
+                return;
+            }
+            Bitmap formatted = rawArt;
+            if (targetW > 0 && targetH > 0 && (rawArt.getWidth() != targetW || rawArt.getHeight() != targetH)) {
+                Bitmap created = AlbumArtAestheticFraming.formatForLockscreen(mContext, rawArt, targetW, targetH);
+                if (created != null) {
+                    formatted = created;
+                }
+            }
+            final Bitmap finalBmp = formatted;
+            mGLHandler.post(() -> {
+                if (mDestroyed || generation != mActiveGeneration || reqId != mArtFormatRequestId || mActiveCanvasVideoPath != null) {
+                    if (finalBmp != rawArt && finalBmp != mAlbumArtBitmap && !finalBmp.isRecycled()) {
+                        finalBmp.recycle();
+                    }
+                    return;
+                }
+
+                boolean canCrossfadeFromPrev = mIsDisplayingAlbumArt && mAlbumArtBitmap != null
+                        && !mAlbumArtBitmap.isRecycled() && mPrevArtTexId != 0
+                        && mAlbumArtBitmap != rawArt;
+
+                if (canCrossfadeFromPrev) {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mPrevArtTexId);
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, mAlbumArtBitmap, 0);
+                    mIsArtCrossfading = true;
+                    mArtAlpha = 0.0f;
+                    mArtCrossfadeStartTime = System.currentTimeMillis();
+                } else {
+                    mIsArtCrossfading = false;
+                    mArtAlpha = 1.0f;
+                }
+
+                Bitmap oldBmp = mAlbumArtBitmap;
+                mAlbumArtBitmap = finalBmp;
+                updateAlbumArtTexture(mAlbumArtBitmap);
+
+                if (oldBmp != null && oldBmp != finalBmp && oldBmp != mRawAlbumArtBitmap && !oldBmp.isRecycled()) {
+                    oldBmp.recycle();
+                }
+
+                if (!mIsMediaPlaying) {
+                    mIsArtCrossfading = false;
+                    mIsDisplayingAlbumArt = false;
+                    return;
+                }
+
+                if (!mCurrentPlayerIsIdle) {
+                    stopVideoPlayback();
+                }
+                mIsDisplayingAlbumArt = true;
+                mNeedRedrawQuality = true;
+
+                if (mCurrentAlpha < 0.99f && !mIsTransitioning) {
+                    startTransitionToMedia();
+                } else {
+                    renderCurrentState();
+                }
+            });
+        });
+    }
+
+    private void clearAlbumArtReferences() {
+        Bitmap oldBmp = mAlbumArtBitmap;
+        Bitmap oldRaw = mRawAlbumArtBitmap;
+        mAlbumArtBitmap = null;
+        mRawAlbumArtBitmap = null;
+        if (oldBmp != null && oldBmp != oldRaw && !oldBmp.isRecycled()) {
+            oldBmp.recycle();
+        }
+    }
+
     private void startTransitionToMedia() {
         if (mIsTransitioning && mTransitionFadeIn) {
-            return; // Already expanding, avoid duplicate ripple
+            return;
         }
         if (!mIsTransitioning && mCurrentAlpha >= 0.99f && mTransitionFadeIn) {
-            return; // Already fully transitioned to media, no duplicate ripple
+            renderCurrentState();
+            return;
         }
         mTransitionFadeIn = true;
         mTransitionStartTime = System.currentTimeMillis();
@@ -420,33 +605,51 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             updateWallpaperTexture();
             if (!mIsMediaPlaying) {
                 resumeAppropriatePlayback();
+            } else {
+                renderCurrentState();
             }
         });
     }
 
     public void requestOverlayRedraw() {
-        mNeedRedrawQuality = true;
-        mGLHandler.post(this::renderCurrentState);
+        mGLHandler.post(() -> {
+            mNeedRedrawQuality = true;
+            renderCurrentState();
+        });
     }
 
     public void onDestroy() {
+        mDestroyed = true;
+        mArtFormatExecutor.shutdownNow();
+        mGLHandler.removeCallbacksAndMessages(null);
         mGLHandler.post(() -> {
             stopVideoPlayback();
             destroyEGL();
+            mGLThread.quitSafely();
         });
-        mGLThread.quitSafely();
     }
 
     @Override
     public void onFrameAvailable(SurfaceTexture surfaceTexture) {
-        mHasNewVideoFrame = true;
-        mGLHandler.post(this::renderCurrentState);
+        mGLHandler.post(() -> {
+            mHasNewVideoFrame = true;
+            renderCurrentState();
+        });
     }
 
     private void resumeAppropriatePlayback() {
         if (mIsMediaPlaying) {
             if (mActiveCanvasVideoPath != null) {
-                startVideoPlayback(mActiveCanvasVideoPath, true, false);
+                if (mActiveCanvasVideoPath.equals(mCurrentlyPlayingVideoPath) && mMediaPlayer != null && mVideoIsReady && !mCurrentPlayerIsIdle) {
+                    try {
+                        if (!mMediaPlayer.isPlaying() && mIsVisible) {
+                            mMediaPlayer.start();
+                        }
+                        renderCurrentState();
+                        return;
+                    } catch (Exception ignored) {}
+                }
+                startVideoPlayback(mActiveCanvasVideoPath, true, false, false);
             } else if (mIsDisplayingAlbumArt && mAlbumArtBitmap != null) {
                 stopVideoPlayback();
                 updateAlbumArtTexture(mAlbumArtBitmap);
@@ -462,12 +665,11 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     private void playIdleBackground(boolean allowVideoIntro) {
         boolean useVideo = allowVideoIntro && WallpaperBackupManager.isIdleVideoMode(mContext) && mEffectiveIdleVideoPath != null;
         if (useVideo) {
-            // Check if already resting on final frame
-            if (mIdleVideoHasCompleted && mEffectiveIdleVideoPath.equals(mCurrentlyPlayingVideoPath) && mMediaPlayer != null) {
-                Log.d(TAG, "Idle video already completed. Resting on final frame.");
+            if (mIdleVideoHasCompleted && mCurrentPlayerIsIdle && mEffectiveIdleVideoPath.equals(mCurrentlyPlayingVideoPath) && mMediaPlayer != null) {
+                renderCurrentState();
                 return;
             }
-            startVideoPlayback(mEffectiveIdleVideoPath, false, false);
+            startVideoPlayback(mEffectiveIdleVideoPath, false, true, false);
         } else {
             stopVideoPlayback();
             mIdleVideoHasCompleted = true;
@@ -476,7 +678,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     }
 
     private void startFadeOutToIdle() {
-        if (mVideoIsReady || (mAlbumArtBitmap != null && mIsDisplayingAlbumArt)) {
+        if ((mVideoIsReady && !mCurrentPlayerIsIdle) || (mAlbumArtBitmap != null && mIsDisplayingAlbumArt)) {
             mTransitionFadeIn = false;
             mTransitionStartTime = System.currentTimeMillis();
             mIsTransitioning = true;
@@ -484,6 +686,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         } else {
             stopVideoPlayback();
             mIsDisplayingAlbumArt = false;
+            mCurrentAlpha = 0.0f;
             playIdleBackground(false);
         }
     }
@@ -508,15 +711,11 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             int[] numConfigs = new int[1];
             EGL14.eglChooseConfig(mEGLDisplay, attribList, 0, configs, 0, 1, numConfigs, 0);
 
-            int[] ctxAttribs = {
-                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
-                    EGL14.EGL_NONE
-            };
+            int[] ctxAttribs = { EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE };
             mEGLContext = EGL14.eglCreateContext(mEGLDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
 
             int[] surfaceAttribs = { EGL14.EGL_NONE };
             mEGLSurface = EGL14.eglCreateWindowSurface(mEGLDisplay, configs[0], holder, surfaceAttribs, 0);
-
             EGL14.eglMakeCurrent(mEGLDisplay, mEGLSurface, mEGLSurface, mEGLContext);
 
             GLES20.glEnable(GLES20.GL_BLEND);
@@ -547,7 +746,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         mQualityTexId = tex[3];
         mPrevArtTexId = tex[4];
 
-        // OES Video Texture
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, mVideoTexId);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
@@ -558,16 +756,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         mSurfaceTexture.setOnFrameAvailableListener(this);
         mVideoInputSurface = new Surface(mSurfaceTexture);
 
-        // 2D Wallpaper Texture
         setup2DTexture(mWallpaperTexId);
-
-        // 2D Album Art Texture
         setup2DTexture(mAlbumArtTexId);
-
-        // 2D Previous Album Art Texture (for seamless track crossfade)
         setup2DTexture(mPrevArtTexId);
-
-        // 2D Playback Quality Overlay Texture
         setup2DTexture(mQualityTexId);
 
         mIdleBitmap = WallpaperBackupManager.loadBackupBitmap(mContext);
@@ -586,6 +777,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         if (mIdleBitmap != null && !mIdleBitmap.isRecycled() && mWallpaperTexId != 0) {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mWallpaperTexId);
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, mIdleBitmap, 0);
+            Log.d(TAG, "Loaded base idle wallpaper texture: " + mIdleBitmap.getWidth() + "x" + mIdleBitmap.getHeight());
+        } else {
+            Log.w(TAG, "Base idle wallpaper bitmap missing or recycled; top reveal backdrop unavailable");
         }
     }
 
@@ -596,7 +790,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         }
     }
 
-    private void startVideoPlayback(String videoPath, boolean loop, boolean animateTransition) {
+    private void startVideoPlayback(String videoPath, boolean loop, boolean isIdleVideo, boolean animateTransition) {
         if (videoPath == null || !new File(videoPath).exists() || mVideoInputSurface == null) {
             Log.w(TAG, "Cannot start video, invalid path: " + videoPath);
             renderCurrentState();
@@ -605,33 +799,48 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
 
         stopVideoPlayback();
         mVideoIsReady = false;
+        mCurrentPlayerIsIdle = isIdleVideo;
         mCurrentlyPlayingVideoPath = videoPath;
+
+        final int serial = ++mPlayerSerial;
+        final int launchGen = mActiveGeneration;
 
         try {
             File vFile = new File(videoPath);
             mCurrentFis = new FileInputStream(vFile);
 
-            mMediaPlayer = new MediaPlayer();
-            mMediaPlayer.setDataSource(mCurrentFis.getFD(), 0, vFile.length());
-            mMediaPlayer.setSurface(mVideoInputSurface);
-            mMediaPlayer.setLooping(loop);
-            mMediaPlayer.setVolume(0f, 0f);
+            final MediaPlayer mp = new MediaPlayer();
+            mMediaPlayer = mp;
+            mp.setDataSource(mCurrentFis.getFD(), 0, vFile.length());
+            mp.setSurface(mVideoInputSurface);
+            mp.setLooping(loop);
+            mp.setVolume(0f, 0f);
 
             if (!loop) {
-                mMediaPlayer.setOnCompletionListener(mp -> {
-                    Log.d(TAG, "Idle video completed (played once). Resting permanently on final frame.");
+                mp.setOnCompletionListener(completedMp -> {
+                    if (serial != mPlayerSerial || completedMp != mMediaPlayer) return;
+                    Log.d(TAG, "Idle video completed. Resting on final frame.");
                     mIdleVideoHasCompleted = true;
                 });
             }
 
-            mMediaPlayer.setOnPreparedListener(mp -> {
-                mVideoWidth = mp.getVideoWidth();
-                mVideoHeight = mp.getVideoHeight();
-                mVideoIsReady = true;
-                Log.d(TAG, "Video prepared: " + mVideoWidth + "x" + mVideoHeight + " (" + vFile.getName() + " | loop=" + loop + ")");
+            mp.setOnPreparedListener(preparedMp -> {
+                if (mDestroyed || serial != mPlayerSerial || preparedMp != mMediaPlayer) {
+                    Log.d(TAG, "Ignoring stale MediaPlayer.onPrepared (serial=" + serial + ")");
+                    return;
+                }
+                if (!isIdleVideo && launchGen != mActiveGeneration) {
+                    Log.d(TAG, "Ignoring stale video prepared for old track gen=" + launchGen);
+                    stopVideoPlayback();
+                    return;
+                }
 
-                // If album art is currently visible or available, fade video in smoothly on top of it!
-                if (mIsDisplayingAlbumArt || mAlbumArtBitmap != null) {
+                mVideoWidth = preparedMp.getVideoWidth();
+                mVideoHeight = preparedMp.getVideoHeight();
+                mVideoIsReady = true;
+                Log.d(TAG, "Video prepared: " + mVideoWidth + "x" + mVideoHeight + " (" + vFile.getName() + " | idle=" + isIdleVideo + ")");
+
+                if (!isIdleVideo && (mIsDisplayingAlbumArt || mAlbumArtBitmap != null)) {
                     mIsVideoFadingIn = true;
                     mVideoFadeStartTime = System.currentTimeMillis();
                     mVideoAlpha = 0.0f;
@@ -640,8 +849,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
                     mVideoAlpha = 1.0f;
                 }
 
-                // Only start a ripple if starting from scratch, never restart on top of existing media transition
-                if (animateTransition && !mIsDisplayingAlbumArt && !mIsTransitioning && mCurrentAlpha < 0.99f) {
+                if (!isIdleVideo && animateTransition && !mIsDisplayingAlbumArt && !mIsTransitioning && mCurrentAlpha < 0.99f) {
                     mTransitionFadeIn = true;
                     mTransitionStartTime = System.currentTimeMillis();
                     mIsTransitioning = true;
@@ -651,18 +859,28 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
                     mRippleRadius = MAX_RIPPLE_RADIUS;
                 }
 
-                mp.start();
+                if (mIsVisible || !isIdleVideo) {
+                    preparedMp.start();
+                    if (!mIsVisible) {
+                        // Pause immediately after decoding first frame if screen is off so wakeup is instant
+                        try { preparedMp.pause(); } catch (Exception ignored) {}
+                    }
+                }
                 renderCurrentState();
             });
 
-            mMediaPlayer.setOnErrorListener((mp, what, extra) -> {
+            mp.setOnErrorListener((errMp, what, extra) -> {
+                if (serial != mPlayerSerial || errMp != mMediaPlayer) return true;
                 Log.e(TAG, "MediaPlayer error: " + what + ", " + extra);
                 stopVideoPlayback();
+                if (!isIdleVideo && mAlbumArtBitmap != null && MediaPlaybackMonitorService.isAlbumArtOnNoCanvasEnabled(mContext)) {
+                    mIsDisplayingAlbumArt = true;
+                }
                 renderCurrentState();
                 return true;
             });
 
-            mMediaPlayer.prepareAsync();
+            mp.prepareAsync();
         } catch (Exception e) {
             Log.e(TAG, "Error starting video in OpenGL: " + e.getMessage(), e);
             stopVideoPlayback();
@@ -671,19 +889,22 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
     }
 
     private void stopVideoPlayback() {
+        mPlayerSerial++; // Invalidates any pending async callbacks in mGLHandler queue!
         mVideoIsReady = false;
         mVideoAlpha = 0.0f;
         mIsVideoFadingIn = false;
+        mCurrentPlayerIsIdle = false;
         mCurrentlyPlayingVideoPath = null;
         if (mMediaPlayer != null) {
-            try {
-                if (mMediaPlayer.isPlaying()) {
-                    mMediaPlayer.stop();
-                }
-                mMediaPlayer.reset();
-                mMediaPlayer.release();
-            } catch (Exception ignored) {}
+            MediaPlayer oldMp = mMediaPlayer;
             mMediaPlayer = null;
+            try {
+                if (oldMp.isPlaying()) {
+                    oldMp.stop();
+                }
+                oldMp.reset();
+                oldMp.release();
+            } catch (Exception ignored) {}
         }
         if (mCurrentFis != null) {
             try { mCurrentFis.close(); } catch (Exception ignored) {}
@@ -691,9 +912,24 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         }
     }
 
+    private void scheduleNextRender(long delayMs) {
+        if (!mIsVisible || mDestroyed) return;
+        mGLHandler.removeCallbacks(mScheduledRenderRunnable);
+        mGLHandler.postDelayed(mScheduledRenderRunnable, delayMs);
+    }
+
     private void renderCurrentState() {
-        if (mEGLDisplay == EGL14.EGL_NO_DISPLAY || mEGLSurface == EGL14.EGL_NO_SURFACE) {
+        if (mDestroyed || mEGLDisplay == EGL14.EGL_NO_DISPLAY || mEGLSurface == EGL14.EGL_NO_SURFACE) {
             return;
+        }
+
+        // Pull latest video frame even if screen is briefly toggling so SurfaceTexture never stalls
+        if (mHasNewVideoFrame && mSurfaceTexture != null) {
+            try {
+                mSurfaceTexture.updateTexImage();
+                mSurfaceTexture.getTransformMatrix(mSTMatrix);
+            } catch (Exception ignored) {}
+            mHasNewVideoFrame = false;
         }
 
         boolean needsContinuousRender = false;
@@ -703,22 +939,21 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             long elapsed = System.currentTimeMillis() - mTransitionStartTime;
             float t = (float) elapsed / (float) TRANSITION_DURATION_MS;
             if (t >= 1.0f) {
-                t = 1.0f;
                 mIsTransitioning = false;
                 if (!mTransitionFadeIn) {
                     stopVideoPlayback();
                     mIsDisplayingAlbumArt = false;
+                    mCurrentAlpha = 0.0f;
                     playIdleBackground(false);
                     return;
                 } else {
                     mCurrentAlpha = 1.0f;
                     mRippleRadius = MAX_RIPPLE_RADIUS;
-                    if (mVideoIsReady && !mIsVideoFadingIn) {
+                    if (mVideoIsReady && !mCurrentPlayerIsIdle && !mIsVideoFadingIn) {
                         mIsDisplayingAlbumArt = false;
                     }
                 }
             } else {
-                // Smooth cubic ease-out
                 float ease = 1.0f - (float) Math.pow(1.0f - t, 3);
                 mCurrentAlpha = mTransitionFadeIn ? ease : (1.0f - ease);
                 mRippleRadius = mTransitionFadeIn ? (ease * MAX_RIPPLE_RADIUS) : ((1.0f - ease) * MAX_RIPPLE_RADIUS);
@@ -740,7 +975,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
                 mIsArtCrossfading = false;
                 mArtAlpha = 1.0f;
             } else {
-                // Cubic ease-out
                 mArtAlpha = 1.0f - (float) Math.pow(1.0f - t, 3);
                 needsContinuousRender = true;
             }
@@ -748,7 +982,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             mArtAlpha = 1.0f;
         }
 
-        // 3. Canvas Video Dissolve / Fade-In over Static Artwork
+        // 3. Canvas Video Dissolve / Fade-In over Static Artwork or Wallpaper
         if (mIsVideoFadingIn) {
             long elapsed = System.currentTimeMillis() - mVideoFadeStartTime;
             float t = (float) elapsed / (float) VIDEO_FADE_DURATION_MS;
@@ -757,7 +991,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
                 mVideoAlpha = 1.0f;
                 mIsDisplayingAlbumArt = false;
             } else {
-                // Cubic ease-out
                 mVideoAlpha = 1.0f - (float) Math.pow(1.0f - t, 3);
                 needsContinuousRender = true;
             }
@@ -767,73 +1000,68 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             mVideoAlpha = 1.0f;
         }
 
-        if (needsContinuousRender || PlaybackQualityOverlay.isLyricAnimating()) {
-            mGLHandler.postDelayed(this::renderCurrentState, 16);
-        }
-
         GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
         int useRipple = mIsTransitioning ? 1 : 0;
 
-        // Base layer: Media artwork layer (or idle wallpaper if resting)
-        boolean showMediaArt = (mAlbumArtBitmap != null && mAlbumArtTexId != 0) &&
-                (mIsMediaPlaying || (mIsTransitioning && !mTransitionFadeIn && mCurrentAlpha > 0.01f));
+        boolean canvasVideoActive = (mVideoIsReady && !mCurrentPlayerIsIdle && mCurrentAlpha > 0.01f && mVideoAlpha > 0.01f);
+        boolean idleVideoActive = (mVideoIsReady && mCurrentPlayerIsIdle);
 
-        if (showMediaArt) {
+        boolean topGradEnabled = MediaPlaybackMonitorService.isTopGradientBlendEnabled(mContext);
+
+        // Always render base wallpaper underneath so Top Gradient Reveal and Cover->Idle dissolves have real backing
+        render2DTexture(mWallpaperTexId,
+                (mIdleBitmap != null) ? mIdleBitmap.getWidth() : mWidth,
+                (mIdleBitmap != null) ? mIdleBitmap.getHeight() : mHeight,
+                1.0f, 0, 0f, false);
+
+        if (canvasVideoActive) {
+            // While Canvas Video fades in over a previously visible Cover, keep Cover underneath fading out cleanly
+            if (mIsVideoFadingIn && mIsDisplayingAlbumArt && mAlbumArtBitmap != null && mAlbumArtTexId != 0) {
+                render2DTexture(mAlbumArtTexId, mAlbumArtBitmap.getWidth(), mAlbumArtBitmap.getHeight(),
+                        mCurrentAlpha * (1.0f - mVideoAlpha), 0, 0f, topGradEnabled);
+            }
+            float effectiveAlpha = mCurrentAlpha * mVideoAlpha;
+            renderVideoFrame(effectiveAlpha, useRipple, mRippleRadius, true);
+        } else if (mIsDisplayingAlbumArt && mAlbumArtBitmap != null && mAlbumArtTexId != 0
+                && (mIsMediaPlaying || (mIsTransitioning && !mTransitionFadeIn && mCurrentAlpha > 0.01f))) {
             if (mIsArtCrossfading && mPrevArtTexId != 0) {
-                // Previous track artwork underneath at full opacity
-                render2DTexture(mPrevArtTexId, mWidth, mHeight, mCurrentAlpha, 0, 0f);
-                // New track artwork dissolving smoothly on top
+                render2DTexture(mPrevArtTexId, mWidth, mHeight, mCurrentAlpha, 0, 0f, topGradEnabled);
                 render2DTexture(mAlbumArtTexId, mAlbumArtBitmap.getWidth(), mAlbumArtBitmap.getHeight(),
-                        mCurrentAlpha * mArtAlpha, 0, 0f);
+                        mCurrentAlpha * mArtAlpha, 0, 0f, topGradEnabled);
             } else if (mIsTransitioning) {
-                render2DTexture(mWallpaperTexId,
-                        (mIdleBitmap != null) ? mIdleBitmap.getWidth() : mWidth,
-                        (mIdleBitmap != null) ? mIdleBitmap.getHeight() : mHeight,
-                        1.0f, 0, 0f);
                 render2DTexture(mAlbumArtTexId, mAlbumArtBitmap.getWidth(), mAlbumArtBitmap.getHeight(),
-                        mCurrentAlpha, useRipple, mRippleRadius);
+                        mCurrentAlpha, useRipple, mRippleRadius, topGradEnabled);
             } else {
                 render2DTexture(mAlbumArtTexId, mAlbumArtBitmap.getWidth(), mAlbumArtBitmap.getHeight(),
-                        1.0f, 0, 0f);
+                        1.0f, 0, 0f, topGradEnabled);
             }
-        } else {
-            // Idle state: Draw backup live wallpaper
-            render2DTexture(mWallpaperTexId,
-                    (mIdleBitmap != null) ? mIdleBitmap.getWidth() : mWidth,
-                    (mIdleBitmap != null) ? mIdleBitmap.getHeight() : mHeight,
-                    1.0f, 0, 0f);
+        } else if (idleVideoActive) {
+            renderVideoFrame(1.0f, 0, 0f, false);
         }
 
-        // Active Canvas Video on top with smooth dissolve (effectiveAlpha)
-        if (mVideoIsReady && mCurrentAlpha > 0.01f && mVideoAlpha > 0.01f) {
-            float effectiveAlpha = mCurrentAlpha * mVideoAlpha;
-            renderVideoFrame(effectiveAlpha, useRipple, mRippleRadius);
-        }
-
-        // Render real-time BitChord playback quality overlay directly above the bottom pill
+        // Playback Quality & Synced Lyrics Overlay
         boolean showOverlay = (mIsMediaPlaying || (mIsTransitioning && !mTransitionFadeIn))
-                && (mVideoIsReady || mIsDisplayingAlbumArt || mIsVideoFadingIn)
+                && (canvasVideoActive || mIsDisplayingAlbumArt)
                 && mCurrentAlpha > 0.05f;
+
         if (showOverlay) {
             renderPlaybackQualityOverlay(mCurrentAlpha);
-            if (MediaPlaybackMonitorService.isNowPlayingCardEnabled(mContext) && mIsMediaPlaying && !mVideoIsReady) {
-                mGLHandler.postDelayed(this::renderCurrentState, 350);
-            }
         }
 
         EGL14.eglSwapBuffers(mEGLDisplay, mEGLSurface);
+
+        // Deduplicated render scheduling ONLY when visible!
+        if (needsContinuousRender || (showOverlay && PlaybackQualityOverlay.isLyricAnimating())) {
+            scheduleNextRender(16);
+        } else if (showOverlay && MediaPlaybackMonitorService.isNowPlayingCardEnabled(mContext) && mIsMediaPlaying && !canvasVideoActive) {
+            scheduleNextRender(250);
+        }
     }
 
-    private void renderVideoFrame(float alpha, int useRipple, float rippleRadius) {
+    private void renderVideoFrame(float alpha, int useRipple, float rippleRadius, boolean isCanvasVideo) {
         try {
-            if (mHasNewVideoFrame) {
-                mSurfaceTexture.updateTexImage();
-                mSurfaceTexture.getTransformMatrix(mSTMatrix);
-                mHasNewVideoFrame = false;
-            }
-
             GLES20.glUseProgram(mProgramOES);
 
             int posHandle = GLES20.glGetAttribLocation(mProgramOES, "aPosition");
@@ -845,8 +1073,13 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             int radHandle = GLES20.glGetUniformLocation(mProgramOES, "uRippleRadius");
             int resHandle = GLES20.glGetUniformLocation(mProgramOES, "uResolution");
             int ctrHandle = GLES20.glGetUniformLocation(mProgramOES, "uRippleCenter");
+            int topGradHandle = GLES20.glGetUniformLocation(mProgramOES, "uTopGradientEnabled");
+            int topGradStartHandle = GLES20.glGetUniformLocation(mProgramOES, "uTopGradStart");
+            int topGradEndHandle = GLES20.glGetUniformLocation(mProgramOES, "uTopGradEnd");
 
-            updateVideoVertices(mVideoWidth, mVideoHeight);
+            boolean applyTopGradient = isCanvasVideo && MediaPlaybackMonitorService.isTopGradientBlendEnabled(mContext);
+            float[] gradBounds = getTopGradientBounds();
+            updateVideoVertices(mVideoWidth, mVideoHeight, applyTopGradient, gradBounds[1]);
 
             GLES20.glEnableVertexAttribArray(posHandle);
             GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 8, mQuadVertices);
@@ -860,9 +1093,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             GLES20.glUniform1f(radHandle, rippleRadius);
             GLES20.glUniform2f(resHandle, (float) mWidth, (float) mHeight);
             GLES20.glUniform2f(ctrHandle, BUTTON_POS_X, BUTTON_POS_Y);
-
-            int topGradHandle = GLES20.glGetUniformLocation(mProgramOES, "uTopGradientEnabled");
-            GLES20.glUniform1i(topGradHandle, MediaPlaybackMonitorService.isTopGradientBlendEnabled(mContext) ? 1 : 0);
+            GLES20.glUniform1i(topGradHandle, applyTopGradient ? 1 : 0);
+            GLES20.glUniform1f(topGradStartHandle, gradBounds[0]);
+            GLES20.glUniform1f(topGradEndHandle, gradBounds[1]);
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, mVideoTexId);
@@ -877,8 +1110,8 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         }
     }
 
-    private void render2DTexture(int texId, int contentW, int contentH, float alpha, int useRipple, float rippleRadius) {
-        if (texId == 0) return;
+    private void render2DTexture(int texId, int contentW, int contentH, float alpha, int useRipple, float rippleRadius, boolean applyTopGradient) {
+        if (texId == 0 || alpha <= 0.005f) return;
 
         GLES20.glUseProgram(mProgram2D);
 
@@ -891,24 +1124,19 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         int radHandle = GLES20.glGetUniformLocation(mProgram2D, "uRippleRadius");
         int resHandle = GLES20.glGetUniformLocation(mProgram2D, "uResolution");
         int ctrHandle = GLES20.glGetUniformLocation(mProgram2D, "uRippleCenter");
+        int topGradHandle = GLES20.glGetUniformLocation(mProgram2D, "uTopGradientEnabled");
+        int topGradStartHandle = GLES20.glGetUniformLocation(mProgram2D, "uTopGradStart");
+        int topGradEndHandle = GLES20.glGetUniformLocation(mProgram2D, "uTopGradEnd");
+        float[] gradBounds = getTopGradientBounds();
 
         updateCropVertices(contentW, contentH);
 
         GLES20.glEnableVertexAttribArray(posHandle);
         GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 8, mQuadVertices);
 
-        float[] texCoords2D = {
-                0.0f, 1.0f,
-                1.0f, 1.0f,
-                0.0f, 0.0f,
-                1.0f, 0.0f
-        };
-        FloatBuffer tb = ByteBuffer.allocateDirect(texCoords2D.length * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(texCoords2D);
-        tb.position(0);
-
+        m2DTexCoords.position(0);
         GLES20.glEnableVertexAttribArray(texHandle);
-        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 8, tb);
+        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 8, m2DTexCoords);
 
         GLES20.glUniformMatrix4fv(stmHandle, 1, false, mIdentityMatrix, 0);
         GLES20.glUniform1f(alpHandle, alpha);
@@ -916,6 +1144,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         GLES20.glUniform1f(radHandle, rippleRadius);
         GLES20.glUniform2f(resHandle, (float) mWidth, (float) mHeight);
         GLES20.glUniform2f(ctrHandle, BUTTON_POS_X, BUTTON_POS_Y);
+        GLES20.glUniform1i(topGradHandle, applyTopGradient ? 1 : 0);
+        GLES20.glUniform1f(topGradStartHandle, gradBounds[0]);
+        GLES20.glUniform1f(topGradEndHandle, gradBounds[1]);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId);
@@ -927,53 +1158,11 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         GLES20.glDisableVertexAttribArray(texHandle);
     }
 
-    private void checkBackgroundLuminance() {
-        long now = System.currentTimeMillis();
-        if (now - mLastLuminanceSampleTime < 300) {
-            return;
-        }
-        mLastLuminanceSampleTime = now;
-
-        if (mWidth <= 0 || mHeight <= 0) return;
-
-        // textX = mWidth * 0.50f; textY = mHeight * 0.862f (top-down origin)
-        // In OpenGL coordinates (bottom-up origin):
-        int sampleX = Math.max(0, mWidth / 2 - 2);
-        int sampleY = Math.max(0, (int) (mHeight * (1.0f - 0.862f)) - 2);
-
-        try {
-            mPixelBuffer.position(0);
-            GLES20.glReadPixels(sampleX, sampleY, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, mPixelBuffer);
-
-            float totalLum = 0.0f;
-            for (int i = 0; i < 16; i++) {
-                int r = mPixelBuffer.get(i * 4) & 0xFF;
-                int g = mPixelBuffer.get(i * 4 + 1) & 0xFF;
-                int b = mPixelBuffer.get(i * 4 + 2) & 0xFF;
-                totalLum += (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
-            }
-            float avgLum = totalLum / 16.0f;
-
-            // Hysteresis: Light if > 0.55, Dark if < 0.42 to avoid rapid jitter
-            boolean newLight = mIsBgLight;
-            if (avgLum > 0.55f) {
-                newLight = true;
-            } else if (avgLum < 0.42f) {
-                newLight = false;
-            }
-
-            if (newLight != mIsBgLight) {
-                mIsBgLight = newLight;
-                mNeedRedrawQuality = true;
-            }
-        } catch (Throwable ignored) {}
-    }
-
     private void renderPlaybackQualityOverlay(float alpha) {
         if (mWidth <= 0 || mHeight <= 0) return;
 
         PlaybackQualityOverlay.initFonts(mContext);
-        String currentQuality = PlaybackQualityOverlay.getQualityText(mContext);
+        String currentQuality = PlaybackQualityOverlay.getCachedQualityText();
         if (currentQuality == null || currentQuality.isEmpty()) return;
 
         boolean isCardEnabled = MediaPlaybackMonitorService.isNowPlayingCardEnabled(mContext);
@@ -995,7 +1184,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         boolean lyricChanged = isCardEnabled && PlaybackQualityOverlay.hasLyricChanged(lyric);
         boolean cardTick = isCardEnabled && (now - mLastCardDrawTime > 250);
 
-        // Recreate overlay bitmap if text changed, lyric changed, card tick elapsed, animation active, or bitmap not ready
         boolean needsRedraw = (mQualityBitmap == null || mQualityBitmap.getWidth() != mWidth ||
                                mQualityBitmap.getHeight() != mHeight ||
                                !currentQuality.equals(mLastQualityText) ||
@@ -1021,11 +1209,9 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             if (isCardEnabled) {
                 PlaybackQualityOverlay.drawBitChordCard(mQualityCanvas, mWidth, mHeight, snapshot, lyric, currentQuality);
             } else {
-                // Draw quality text cleanly in light color without dynamic changing
                 PlaybackQualityOverlay.drawQualityPill(mQualityCanvas, mWidth, mHeight, currentQuality);
             }
 
-            // Upload to GPU texture
             if (mQualityTexId != 0) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mQualityTexId);
                 GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, mQualityBitmap, 0);
@@ -1033,7 +1219,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         }
 
         if (mQualityTexId == 0) return;
-
         renderOverlayQuad(mQualityTexId, alpha);
     }
 
@@ -1051,32 +1236,15 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         int radHandle = GLES20.glGetUniformLocation(mProgram2D, "uRippleRadius");
         int resHandle = GLES20.glGetUniformLocation(mProgram2D, "uResolution");
         int ctrHandle = GLES20.glGetUniformLocation(mProgram2D, "uRippleCenter");
+        int topGradHandle = GLES20.glGetUniformLocation(mProgram2D, "uTopGradientEnabled");
 
-        float[] fullQuad = {
-                -1.0f, -1.0f,
-                 1.0f, -1.0f,
-                -1.0f,  1.0f,
-                 1.0f,  1.0f
-        };
-        FloatBuffer qb = ByteBuffer.allocateDirect(fullQuad.length * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(fullQuad);
-        qb.position(0);
-
-        float[] texCoords2D = {
-                0.0f, 1.0f,
-                1.0f, 1.0f,
-                0.0f, 0.0f,
-                1.0f, 0.0f
-        };
-        FloatBuffer tb = ByteBuffer.allocateDirect(texCoords2D.length * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer().put(texCoords2D);
-        tb.position(0);
-
+        mFullScreenQuad.position(0);
         GLES20.glEnableVertexAttribArray(posHandle);
-        GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 8, qb);
+        GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 8, mFullScreenQuad);
 
+        m2DTexCoords.position(0);
         GLES20.glEnableVertexAttribArray(texHandle);
-        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 8, tb);
+        GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 8, m2DTexCoords);
 
         GLES20.glUniformMatrix4fv(stmHandle, 1, false, mIdentityMatrix, 0);
         GLES20.glUniform1f(alpHandle, alpha);
@@ -1084,6 +1252,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         GLES20.glUniform1f(radHandle, 0f);
         GLES20.glUniform2f(resHandle, (float) mWidth, (float) mHeight);
         GLES20.glUniform2f(ctrHandle, BUTTON_POS_X, BUTTON_POS_Y);
+        GLES20.glUniform1i(topGradHandle, 0);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId);
@@ -1095,7 +1264,16 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
         GLES20.glDisableVertexAttribArray(texHandle);
     }
 
-    private void updateVideoVertices(int contentWidth, int contentHeight) {
+    private float[] getTopGradientBounds() {
+        int pct = MediaPlaybackMonitorService.getTopGradientRevealPercent(mContext);
+        float frac = pct / 100.0f;
+        float topEnd = Math.max(0.25f, Math.min(0.95f, 1.0f - (frac * 0.65f)));
+        float fadeWidth = 0.16f + (frac * 0.24f);
+        float topStart = Math.max(0.05f, topEnd - fadeWidth);
+        return new float[] { topStart, topEnd };
+    }
+
+    private void updateVideoVertices(int contentWidth, int contentHeight, boolean topGrad, float topEndNormY) {
         if (contentWidth <= 0 || contentHeight <= 0 || mWidth <= 0 || mHeight <= 0) {
             float[] defaultQuad = { -1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f };
             mQuadVertices.position(0);
@@ -1104,25 +1282,32 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             return;
         }
 
-        // Width exactly fits the screen (NDC x in [-1.0, 1.0])
-        // Aligned to bottom (NDC y starts at -1.0)
         float screenRatio = (float) mWidth / (float) mHeight;
         float contentRatio = (float) contentWidth / (float) contentHeight;
 
-        // Video height in NDC maintaining content aspect ratio when width fills screen (width NDC = 2.0f)
-        float ndcHeight = 2.0f * (screenRatio / contentRatio);
-        float bottom = -1.0f;
-        float top = bottom + ndcHeight;
+        if (!topGrad) {
+            updateCropVertices(contentWidth, contentHeight);
+        } else {
+            float ndcHeight = 2.0f * (screenRatio / contentRatio);
+            float bottom = -1.0f;
+            float top = bottom + ndcHeight;
+            float minTopNdc = Math.max(0.55f, (topEndNormY * 2.0f) - 1.0f);
+            // Crop-fill full height if video wouldn't reach past topEndNormY so the gradient never exposes a hard cut edge
+            if (top < minTopNdc) {
+                updateCropVertices(contentWidth, contentHeight);
+                return;
+            }
 
-        float[] quad = {
-                -1.0f, bottom,
-                 1.0f, bottom,
-                -1.0f, top,
-                 1.0f, top
-        };
-        mQuadVertices.position(0);
-        mQuadVertices.put(quad);
-        mQuadVertices.position(0);
+            float[] quad = {
+                    -1.0f, bottom,
+                     1.0f, bottom,
+                    -1.0f, top,
+                     1.0f, top
+            };
+            mQuadVertices.position(0);
+            mQuadVertices.put(quad);
+            mQuadVertices.position(0);
+        }
     }
 
     private void updateCropVertices(int contentWidth, int contentHeight) {
@@ -1139,7 +1324,6 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
 
         float scaleX = 1.0f;
         float scaleY = 1.0f;
-
         if (contentRatio > screenRatio) {
             scaleX = contentRatio / screenRatio;
         } else {
@@ -1162,6 +1346,7 @@ public class GLVideoWallpaperRenderer implements SurfaceTexture.OnFrameAvailable
             mQualityBitmap.recycle();
             mQualityBitmap = null;
         }
+        clearAlbumArtReferences();
         if (mSurfaceTexture != null) {
             mSurfaceTexture.release();
             mSurfaceTexture = null;

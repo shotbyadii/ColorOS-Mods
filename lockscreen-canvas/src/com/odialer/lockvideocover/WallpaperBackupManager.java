@@ -1,8 +1,13 @@
 package com.odialer.lockvideocover;
 
+import android.app.WallpaperManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.media.MediaMetadataRetriever;
 import android.util.Log;
 
 import java.io.File;
@@ -13,6 +18,7 @@ public class WallpaperBackupManager {
     private static final String TAG = "WallpaperBackup";
     private static final String IMAGE_FILE_NAME = "original_lock_wallpaper.png";
     private static final String VIDEO_FILE_NAME = "idle_wallpaper_video.mp4";
+    private static final String POSTER_FILE_NAME = "idle_video_poster_v2.jpg";
     private static final String PREF_NAME = "wallpaper_prefs";
     private static final String KEY_IDLE_MODE = "idle_mode"; // "video" or "image"
 
@@ -22,6 +28,17 @@ public class WallpaperBackupManager {
 
     public static File getVideoFile(Context context) {
         return new File(context.getFilesDir(), VIDEO_FILE_NAME);
+    }
+
+    private static File getPosterFile(Context context) {
+        return new File(context.getFilesDir(), POSTER_FILE_NAME);
+    }
+
+    private static void invalidateCachedPoster(Context context) {
+        File poster = getPosterFile(context);
+        if (poster.exists()) {
+            poster.delete();
+        }
     }
 
     public static boolean isIdleVideoMode(Context context) {
@@ -68,6 +85,7 @@ public class WallpaperBackupManager {
                 bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos);
             }
             bitmap.recycle();
+            invalidateCachedPoster(context);
             setIdleMode(context, "image");
             Log.d(TAG, "Custom image wallpaper saved: " + target.length() + " bytes");
             return true;
@@ -87,6 +105,7 @@ public class WallpaperBackupManager {
                     fos.write(buf, 0, len);
                 }
             }
+            invalidateCachedPoster(context);
             setIdleMode(context, "video");
             Log.d(TAG, "Custom video wallpaper saved: " + target.length() + " bytes");
             return true;
@@ -101,6 +120,11 @@ public class WallpaperBackupManager {
         if (customVideo.exists()) {
             customVideo.delete();
         }
+        File customImage = getImageFile(context);
+        if (customImage.exists()) {
+            customImage.delete();
+        }
+        invalidateCachedPoster(context);
         setIdleMode(context, "video");
         ensureStockVideoExtracted(context);
     }
@@ -133,44 +157,92 @@ public class WallpaperBackupManager {
     }
 
     public static Bitmap loadBackupBitmap(Context context) {
+        // Respect active idle mode! Only use custom image when in image mode (or if image exists & no video)
+        boolean videoMode = isIdleVideoMode(context);
+        if (!videoMode) {
+            File file = getImageFile(context);
+            if (file.exists() && file.length() > 5000) {
+                try {
+                    Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
+                    if (bmp != null) return bmp;
+                } catch (Exception e) {
+                    Log.w(TAG, "Error loading custom wallpaper: " + e.getMessage());
+                }
+            }
+        }
+
+        Bitmap poster = getIdleVideoPoster(context);
+        if (poster != null) return poster;
+
         File file = getImageFile(context);
         if (file.exists() && file.length() > 5000) {
             try {
                 Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
                 if (bmp != null) return bmp;
-            } catch (Exception e) {
-                Log.w(TAG, "Error loading custom wallpaper: " + e.getMessage());
-            }
+            } catch (Exception ignored) {}
         }
 
-        // Return the first/poster frame of the idle video (Oppo Find X9 live wallpaper)
-        return getIdleVideoPoster(context);
+        try {
+            WallpaperManager wm = WallpaperManager.getInstance(context);
+            if (wm != null) {
+                Drawable d = wm.getDrawable();
+                if (d instanceof BitmapDrawable) {
+                    return ((BitmapDrawable) d).getBitmap();
+                } else if (d != null && d.getIntrinsicWidth() > 0 && d.getIntrinsicHeight() > 0) {
+                    Bitmap bmp = Bitmap.createBitmap(d.getIntrinsicWidth(), d.getIntrinsicHeight(), Bitmap.Config.ARGB_8888);
+                    Canvas c = new Canvas(bmp);
+                    d.setBounds(0, 0, c.getWidth(), c.getHeight());
+                    d.draw(c);
+                    return bmp;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not load system wallpaper drawable: " + t.getMessage());
+        }
+
+        return null;
     }
 
     public static Bitmap getIdleVideoPoster(Context context) {
-        File posterFile = new File(context.getFilesDir(), "idle_video_poster.jpg");
-        if (posterFile.exists() && posterFile.length() > 1000) {
+        File posterFile = getPosterFile(context);
+        String videoPath = getEffectiveIdleVideoPath(context);
+        File videoFile = (videoPath != null) ? new File(videoPath) : null;
+
+        // Validate cached poster is newer than the active video file
+        if (posterFile.exists() && posterFile.length() > 1000 && videoFile != null && videoFile.exists()
+                && posterFile.lastModified() >= videoFile.lastModified()) {
             try {
                 Bitmap bmp = BitmapFactory.decodeFile(posterFile.getAbsolutePath());
                 if (bmp != null) return bmp;
             } catch (Exception ignored) {}
         }
 
-        String videoPath = getEffectiveIdleVideoPath(context);
-        if (videoPath != null && new File(videoPath).exists()) {
+        if (videoFile != null && videoFile.exists()) {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
             try {
-                android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
                 mmr.setDataSource(videoPath);
-                Bitmap poster = mmr.getFrameAtTime(500000);
-                mmr.release();
+                long durationMs = 0;
+                try {
+                    String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    if (durStr != null) durationMs = Long.parseLong(durStr);
+                } catch (Exception ignored) {}
+
+                // Sample ~80% into the video so intro fade-in videos settle cleanly on the brightest frame
+                long sampleUs = (durationMs > 400) ? (durationMs * 800L) : 500000L;
+                Bitmap poster = mmr.getFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (poster == null) {
+                    poster = mmr.getFrameAtTime(500000L);
+                }
                 if (poster != null) {
                     try (FileOutputStream fos = new FileOutputStream(posterFile)) {
-                        poster.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+                        poster.compress(Bitmap.CompressFormat.JPEG, 92, fos);
                     } catch (Exception ignored) {}
                     return poster;
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Could not extract idle video poster: " + e.getMessage());
+            } finally {
+                try { mmr.release(); } catch (Exception ignored) {}
             }
         }
         return null;
